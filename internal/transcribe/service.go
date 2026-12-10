@@ -122,7 +122,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("split: %w", err)
 		}
-		defer os.RemoveAll(dir)
+		defer func() { _ = os.RemoveAll(dir) }()
 		parts, err := media.SplitSilence(ctx, resolved.Path, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			s.log.Error("transcribe", "request_id", requestID, "stage", "split", "err", err)

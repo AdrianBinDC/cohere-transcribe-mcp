@@ -112,7 +112,7 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 		host := hostOf(raw)
 		return nil, fmt.Errorf("download: %s: %w", host, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	finalHost := resp.Request.URL.Host
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

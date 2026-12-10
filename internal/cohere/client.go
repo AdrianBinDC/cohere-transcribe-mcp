@@ -51,7 +51,7 @@ func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*Transc
 	if err != nil {
 		return nil, 0, fmt.Errorf("transcribe: open: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	part, err := w.CreateFormFile("file", filepath.Base(req.FilePath))
 	if err != nil {
@@ -86,7 +86,7 @@ func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*Transc
 	if err != nil {
 		return nil, 0, fmt.Errorf("transcribe: upstream: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, resp.StatusCode, fmt.Errorf("transcribe: upstream %d from %s (body=%s)", resp.StatusCode, c.BaseURL, truncate(string(raw), 200))
