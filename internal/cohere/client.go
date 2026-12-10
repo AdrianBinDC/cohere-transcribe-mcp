@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 )
 
 // Client POSTs multipart audio to /v1/audio/transcriptions.
@@ -101,6 +103,72 @@ func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*Transc
 		return &TranscribeResult{Text: text}, resp.StatusCode, nil
 	}
 	return &out, resp.StatusCode, nil
+}
+
+// TranscribeWords uploads audio and returns word timestamps.
+func (c *Client) TranscribeWords(ctx context.Context, req TranscribeRequest) ([]captions.Word, error) {
+	if c.BaseURL == "" {
+		return nil, fmt.Errorf("transcribe: empty BaseURL")
+	}
+	if req.Model == "" {
+		return nil, fmt.Errorf("transcribe: empty model")
+	}
+
+	body := &bytes.Buffer{}
+	w := multipart.NewWriter(body)
+	f, err := os.Open(req.FilePath)
+	if err != nil {
+		return nil, fmt.Errorf("transcribe: open: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	part, err := w.CreateFormFile("file", filepath.Base(req.FilePath))
+	if err != nil {
+		return nil, fmt.Errorf("transcribe: form file: %w", err)
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return nil, fmt.Errorf("transcribe: copy: %w", err)
+	}
+	_ = w.WriteField("model", req.Model)
+	if req.Language != "" {
+		_ = w.WriteField("language", req.Language)
+	}
+	if req.TranscriptMode != "" {
+		_ = w.WriteField("transcript_mode", req.TranscriptMode)
+	}
+	_ = w.WriteField("response_format", "verbose_json")
+	_ = w.WriteField("timestamp_granularities[]", "word")
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("transcribe: multipart: %w", err)
+	}
+
+	url := strings.TrimRight(c.BaseURL, "/") + "/v1/audio/transcriptions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
+	if err != nil {
+		return nil, fmt.Errorf("transcribe: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", w.FormDataContentType())
+
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Minute}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("transcribe: upstream unreachable at %s — is asr ready? (%w)", c.BaseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("transcribe: upstream %d from %s (body=%s)", resp.StatusCode, c.BaseURL, truncate(string(raw), 200))
+	}
+	var out struct {
+		Words []captions.Word `json:"words"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("transcribe: decode words: %w", err)
+	}
+	return out.Words, nil
 }
 
 func truncate(s string, n int) string {

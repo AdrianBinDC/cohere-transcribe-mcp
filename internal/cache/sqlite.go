@@ -4,12 +4,14 @@ package cache
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
 	// Register the pure-Go SQLite driver with database/sql (no CGO).
@@ -57,6 +59,12 @@ CREATE TABLE IF NOT EXISTS transcripts (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transcripts_created_at ON transcripts(created_at);
+CREATE TABLE IF NOT EXISTS word_timestamps (
+	cache_key TEXT PRIMARY KEY,
+	words_json TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_word_timestamps_created_at ON word_timestamps(created_at);
 `
 	if _, err := sqlDB.Exec(schema); err != nil {
 		_ = sqlDB.Close()
@@ -88,6 +96,58 @@ func (db *DB) PurgeExpired(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cache: purge: %w", err)
 	}
+	_, err = db.sql.ExecContext(ctx, `DELETE FROM word_timestamps WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge words: %w", err)
+	}
+	return nil
+}
+
+// GetWords returns cached word timestamps when present and fresh.
+func (db *DB) GetWords(ctx context.Context, key string) ([]captions.Word, bool, error) {
+	var raw string
+	var createdAt int64
+	err := db.sql.QueryRowContext(ctx, `SELECT words_json, created_at FROM word_timestamps WHERE cache_key = ?`, key).Scan(&raw, &createdAt)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("cache: get words: %w", err)
+	}
+	if db.ttl > 0 && createdAt < time.Now().Add(-db.ttl).Unix() {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM word_timestamps WHERE cache_key = ?`, key)
+		return nil, false, nil
+	}
+	var words []captions.Word
+	if err := json.Unmarshal([]byte(raw), &words); err != nil {
+		return nil, false, fmt.Errorf("cache: decode words: %w", err)
+	}
+	if len(words) == 0 {
+		return nil, false, nil
+	}
+	return words, true, nil
+}
+
+// PutWords stores word timestamps as JSON. Audio bytes are not stored.
+func (db *DB) PutWords(ctx context.Context, key string, words []captions.Word) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("cache: put words: empty key")
+	}
+	raw, err := json.Marshal(words)
+	if err != nil {
+		return fmt.Errorf("cache: encode words: %w", err)
+	}
+	_, err = db.sql.ExecContext(ctx, `
+INSERT INTO word_timestamps (cache_key, words_json, created_at)
+VALUES (?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	words_json=excluded.words_json,
+	created_at=excluded.created_at
+`, key, string(raw), time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("cache: put words: %w", err)
+	}
+	_ = db.PurgeExpired(ctx)
 	return nil
 }
 

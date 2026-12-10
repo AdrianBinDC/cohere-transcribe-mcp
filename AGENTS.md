@@ -12,17 +12,19 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 4. `curl -fsS http://127.0.0.1:8084/healthz`
 5. Point Hermes at **`http://127.0.0.1:8084/mcp`**.
 6. Call `transcribe` with an `audio_url` from rss-reader (or a local path). Hermes summarizes — this MCP only returns transcript text + duration.
+7. Call `captions` only when SRT or WebVTT is needed. It returns caption text and reuses cached word timestamps for 30 days.
 
 ## Module map
 
 - `cmd/cohere-transcribe-mcp` — process entrypoint
 - `internal/config` — env loading (`COHERE_*`, `MCP_*`)
-- `internal/server` — `/healthz` + streamable HTTP MCP at `/mcp`
+- `internal/server` — `/healthz` + streamable HTTP MCP at `/mcp` (`transcribe`, `captions`)
+- `internal/captions` — word grouping plus SRT and WebVTT text
 - `internal/source` — path jail + URL download (redirects)
 - `internal/cohere` — multipart client for `/v1/audio/transcriptions`
 - `internal/media` — `ffprobe` / `ffmpeg` split over size/duration caps
 - `internal/transcribe` — orchestration + `MCP_MAX_IN_FLIGHT` semaphore + cache `Store` port
-- `internal/cache` — SQLite transcript cache adapter (WAL, TTL)
+- `internal/cache` — SQLite transcript cache adapter (WAL, TTL), plus word-timestamp JSON
 - `scripts/ctm` — Compose launcher (`nano` / `full`)
 
 ## Env knobs

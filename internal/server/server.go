@@ -65,6 +65,10 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 		Name:        "transcribe",
 		Description: "Transcribe audio from a local path or URL via Cohere Transcribe. Returns raw transcript text plus duration. Does not summarize.",
 	}, s.handleTranscribe)
+	mcp.AddTool(mcpServer, &mcp.Tool{
+		Name:        "captions",
+		Description: "Build SRT and WebVTT captions from word timestamps. Reuses cached timestamps when present. Does not change transcribe.",
+	}, s.handleCaptions)
 
 	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
@@ -72,6 +76,25 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	s.mux.Handle("/mcp", handler)
 	s.mux.Handle("/mcp/", handler)
 	return s
+}
+
+func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, any, error) {
+	out, err := s.svc.Captions(ctx, transcribe.Request{
+		Source:         args.Source,
+		Model:          args.Model,
+		Language:       args.Language,
+		TranscriptMode: args.TranscriptMode,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+			IsError: true,
+		}, nil, nil
+	}
+	payload, _ := json.MarshalIndent(out, "", "  ")
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
+	}, out, nil
 }
 
 func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, any, error) {

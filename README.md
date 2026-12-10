@@ -20,7 +20,7 @@ curl -fsS http://127.0.0.1:8084/healthz
 
 Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
-### Tool
+### Tools
 
 `transcribe(source, model?, language?, transcript_mode?)`
 
@@ -28,6 +28,15 @@ Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 - Returns JSON: `text`, `duration_seconds`, `model`, optional `language` / `chunks` / `cache_hit`
 - Persists transcripts in SQLite (on by default, 30-day TTL) so repeat `transcribe` of the same audio skips the GPU
 - Does **not** summarize, fetch RSS, or queue jobs
+- Does **not** request timestamps or return captions
+
+`captions(source, model?, language?, transcript_mode?)`
+
+- Builds SRT and WebVTT from word timestamps
+- Returns JSON: `srt`, `vtt`, `cue_count`, optional `cache_hit`
+- Caches word timestamps for the same 30-day TTL, keyed by audio content and transcription settings
+- A second captions call for the same audio reuses those timestamps and skips a new timestamp request
+- Runs only when captions are requested
 
 ## Ops
 

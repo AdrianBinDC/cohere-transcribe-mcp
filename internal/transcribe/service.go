@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
@@ -71,6 +72,97 @@ type chunkOut struct {
 	text     string
 	duration float64
 	language string
+}
+
+type fileWords struct {
+	svc *Service
+}
+
+func (f fileWords) Words(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
+	return f.svc.wordsForFile(ctx, path, model, language, transcriptMode)
+}
+
+func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
+	probe, err := media.ProbeFile(ctx, path)
+	if err != nil {
+		probe = &media.Probe{}
+	}
+	files := []string{path}
+	var cleanup string
+	if media.NeedsSplit(probe, s.cfg.MaxDurationS, s.cfg.MaxFileSizeMB) {
+		dir, err := os.MkdirTemp("", "ctm-caption-split-*")
+		if err != nil {
+			return nil, fmt.Errorf("split: %w", err)
+		}
+		cleanup = dir
+		parts, err := media.SplitSilence(ctx, path, dir, s.cfg.MaxDurationS)
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+		files = parts
+	}
+	if cleanup != "" {
+		defer func() { _ = os.RemoveAll(cleanup) }()
+	}
+
+	chunks := make([][]captions.Word, len(files))
+	durations := make([]float64, len(files))
+	for i, f := range files {
+		words, err := s.client.TranscribeWords(ctx, cohere.TranscribeRequest{
+			FilePath:       f,
+			Model:          model,
+			Language:       language,
+			TranscriptMode: transcriptMode,
+		})
+		if err != nil {
+			return nil, err
+		}
+		chunks[i] = words
+		if part, err := media.ProbeFile(ctx, f); err == nil {
+			durations[i] = part.DurationS
+		}
+	}
+	if len(files) == 1 {
+		return chunks[0], nil
+	}
+	return captions.JoinChunks(chunks, durations), nil
+}
+
+// Captions returns SRT and VTT for one source, reusing cached word timestamps.
+func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportResult, error) {
+	model := req.Model
+	if model == "" {
+		model = s.cfg.Model
+	}
+	resolved, err := source.Resolve(ctx, req.Source, source.Options{
+		AudioRoot:     s.cfg.AudioRoot,
+		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resolved.Cleanup()
+
+	contentHash, err := hashFile(resolved.Path)
+	if err != nil {
+		return nil, err
+	}
+	key := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
+
+	var cache captions.WordCache
+	if wc, ok := s.store.(captions.WordCache); ok {
+		cache = wc
+	}
+	return captions.Export(ctx, captions.ExportRequest{
+		Path:           resolved.Path,
+		Key:            key,
+		Model:          model,
+		Language:       req.Language,
+		TranscriptMode: req.TranscriptMode,
+		Cache:          cache,
+		From:           fileWords{svc: s},
+	})
 }
 
 // Run executes one transcription job.
