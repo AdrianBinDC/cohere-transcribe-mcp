@@ -12,6 +12,7 @@ import (
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
+	// Register the pure-Go SQLite driver with database/sql (no CGO).
 	_ "modernc.org/sqlite"
 )
 
