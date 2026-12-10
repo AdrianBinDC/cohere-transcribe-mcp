@@ -7,6 +7,7 @@ services:
   mcp:
     build: .
     image: cohere-transcribe-mcp:local
+    restart: unless-stopped
     ports:
       - "8084:8084"
     environment:
@@ -32,6 +33,7 @@ services:
   # Default = Nano. Full (2B) via ./scripts/ctm up full.
   asr:
     image: vllm/vllm-openai:cohere-asr-v2
+    restart: unless-stopped
     gpus: all
     ipc: host
     ports:
