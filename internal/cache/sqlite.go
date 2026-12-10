@@ -1,0 +1,147 @@
+// Package cache is the SQLite adapter for transcribe.Store.
+package cache
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
+
+	_ "modernc.org/sqlite"
+)
+
+// DB is a SQLite-backed transcript cache.
+type DB struct {
+	sql *sql.DB
+	ttl time.Duration // 0 = no expiry
+}
+
+// Open creates or opens a WAL SQLite database at path.
+func Open(path string, ttl time.Duration) (*DB, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("cache: path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("cache: mkdir: %w", err)
+	}
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("cache: open: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: wal: %w", err)
+	}
+	if _, err := sqlDB.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: busy_timeout: %w", err)
+	}
+	const schema = `
+CREATE TABLE IF NOT EXISTS transcripts (
+	cache_key TEXT PRIMARY KEY,
+	source TEXT NOT NULL DEFAULT '',
+	content_hash TEXT NOT NULL,
+	text TEXT NOT NULL,
+	duration_seconds REAL NOT NULL DEFAULT 0,
+	language TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	chunks INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transcripts_created_at ON transcripts(created_at);
+`
+	if _, err := sqlDB.Exec(schema); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: schema: %w", err)
+	}
+	db := &DB{sql: sqlDB, ttl: ttl}
+	if err := db.PurgeExpired(context.Background()); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: purge: %w", err)
+	}
+	return db, nil
+}
+
+// Close releases the database handle.
+func (db *DB) Close() error {
+	if db == nil || db.sql == nil {
+		return nil
+	}
+	return db.sql.Close()
+}
+
+// PurgeExpired deletes rows older than the configured TTL. No-op when TTL is 0.
+func (db *DB) PurgeExpired(ctx context.Context) error {
+	if db.ttl <= 0 {
+		return nil
+	}
+	cutoff := time.Now().Add(-db.ttl).Unix()
+	_, err := db.sql.ExecContext(ctx, `DELETE FROM transcripts WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge: %w", err)
+	}
+	return nil
+}
+
+// Get implements transcribe.Store.
+func (db *DB) Get(ctx context.Context, key string) (transcribe.Entry, bool, error) {
+	var e transcribe.Entry
+	var createdAt int64
+	err := db.sql.QueryRowContext(ctx, `
+SELECT cache_key, source, content_hash, text, duration_seconds, language, model, chunks, created_at
+FROM transcripts WHERE cache_key = ?`, key).Scan(
+		&e.Key, &e.Source, &e.ContentHash, &e.Text, &e.DurationSeconds, &e.Language, &e.Model, &e.Chunks, &createdAt,
+	)
+	if err == sql.ErrNoRows {
+		return transcribe.Entry{}, false, nil
+	}
+	if err != nil {
+		return transcribe.Entry{}, false, fmt.Errorf("cache: get: %w", err)
+	}
+	if strings.TrimSpace(e.Text) == "" {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM transcripts WHERE cache_key = ?`, key)
+		return transcribe.Entry{}, false, nil
+	}
+	if db.ttl > 0 && createdAt < time.Now().Add(-db.ttl).Unix() {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM transcripts WHERE cache_key = ?`, key)
+		return transcribe.Entry{}, false, nil
+	}
+	return e, true, nil
+}
+
+// Put implements transcribe.Store.
+func (db *DB) Put(ctx context.Context, e transcribe.Entry) error {
+	if strings.TrimSpace(e.Key) == "" {
+		return fmt.Errorf("cache: put: empty key")
+	}
+	if strings.TrimSpace(e.Text) == "" {
+		return fmt.Errorf("cache: put: empty text")
+	}
+	_, err := db.sql.ExecContext(ctx, `
+INSERT INTO transcripts (
+	cache_key, source, content_hash, text, duration_seconds, language, model, chunks, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	source=excluded.source,
+	content_hash=excluded.content_hash,
+	text=excluded.text,
+	duration_seconds=excluded.duration_seconds,
+	language=excluded.language,
+	model=excluded.model,
+	chunks=excluded.chunks,
+	created_at=excluded.created_at
+`, e.Key, e.Source, e.ContentHash, e.Text, e.DurationSeconds, e.Language, e.Model, e.Chunks, time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("cache: put: %w", err)
+	}
+	// TTL purge is best-effort; a failed purge must not fail a successful write.
+	_ = db.PurgeExpired(ctx)
+	return nil
+}

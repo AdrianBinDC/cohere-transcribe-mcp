@@ -21,7 +21,8 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 - `internal/source` — path jail + URL download (redirects)
 - `internal/cohere` — multipart client for `/v1/audio/transcriptions`
 - `internal/media` — `ffprobe` / `ffmpeg` split over size/duration caps
-- `internal/transcribe` — orchestration + `MCP_MAX_IN_FLIGHT` semaphore
+- `internal/transcribe` — orchestration + `MCP_MAX_IN_FLIGHT` semaphore + cache `Store` port
+- `internal/cache` — SQLite transcript cache adapter (WAL, TTL)
 - `scripts/ctm` — Compose launcher (`nano` / `full`)
 
 ## Env knobs
@@ -36,6 +37,9 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 | `MCP_MAX_DURATION_S` | `3900` | Split threshold (under vLLM ~4000s) |
 | `MCP_MAX_FILE_SIZE_MB` | `700` | Split threshold |
 | `MCP_HTTP_TIMEOUT_S` | `600` | Upstream HTTP timeout |
+| `MCP_CACHE` | `1` (on) | Transcript cache; set `0`/`false`/`off` to disable |
+| `MCP_CACHE_DB` | `~/.local/share/cohere-transcribe-mcp/cache.db` | SQLite path (Compose: `/data/cache.db`) |
+| `MCP_CACHE_TTL_DAYS` | `30` | Evict rows older than N days; `0` = no expiry |
 
 ## Model constraints
 

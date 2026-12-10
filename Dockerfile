@@ -10,9 +10,12 @@ FROM debian:bookworm-slim
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
 	&& rm -rf /var/lib/apt/lists/* \
-	&& useradd --create-home --uid 1000 mcp
+	&& useradd --create-home --uid 1000 mcp \
+	&& mkdir -p /data \
+	&& chown mcp:mcp /data
 COPY --from=build /out/cohere-transcribe-mcp /usr/local/bin/cohere-transcribe-mcp
 USER mcp
 EXPOSE 8084
 ENV MCP_LISTEN=:8084
+ENV MCP_CACHE_DB=/data/cache.db
 CMD ["cohere-transcribe-mcp"]
