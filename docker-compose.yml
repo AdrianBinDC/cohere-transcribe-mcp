@@ -1,6 +1,5 @@
-# cohere-transcribe — MCP (HTTP :8084) + ASR (vLLM :8011).
-# Default profile: nano (450M). Use: docker compose --profile full up
-# Prefer ./scripts/ctm up [nano|full] once that launcher lands.
+# cohere-transcribe — MCP (HTTP :8084/mcp) + ASR (vLLM :8011).
+# Default: Nano (450M). Prefer: ./scripts/ctm up [nano|full]
 
 name: cohere-transcribe
 

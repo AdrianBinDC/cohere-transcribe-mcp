@@ -1,23 +1,45 @@
 # cohere-transcribe-mcp
 
-HTTP [MCP](https://modelcontextprotocol.io/) server that turns audio (local path or URL) into text via [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or Transcribe 2.0, served by vLLM.
+HTTP [MCP](https://modelcontextprotocol.io/) server that turns audio (local path or URL) into text via [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or [Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), served by vLLM.
 
 This repo is the **client + Compose stack**. Model weights stay in a Hugging Face cache volume — they are not baked into the MCP image.
 
 ```text
-Hermes  --HTTP-->  mcp(:8084)  --multipart-->  asr(:8011 / vLLM)
+Hermes  --HTTP-->  mcp(:8084/mcp)  --multipart-->  asr(:8011 / vLLM)
+rss-reader supplies audio_url; Hermes summarizes the transcript.
 ```
 
 ## Quick start
 
 ```bash
-docker compose up --build
+./scripts/ctm up          # Nano (450M) — default
+# ./scripts/ctm up full   # Transcribe 2.0 (2B)
+
 curl -fsS http://127.0.0.1:8084/healthz
 ```
 
-Point your MCP client at `http://127.0.0.1:8084`. The `transcribe` tool lands in the next iteration; `/healthz` is live now.
+Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
-See [AGENTS.md](AGENTS.md) for env knobs, verification commands, and agent setup.
+### Tool
+
+`transcribe(source, model?, language?, transcript_mode?)`
+
+- `source`: local path (optional `MCP_AUDIO_ROOT` jail) or URL (redirects followed, e.g. podcast CDNs)
+- Returns JSON: `text`, `duration_seconds`, `model`, optional `language` / `chunks`
+- Does **not** summarize, fetch RSS, or queue jobs
+
+## Ops
+
+| Command | Meaning |
+|---|---|
+| `./scripts/ctm up [nano\|full]` | Build/start stack |
+| `./scripts/ctm down` | Stop |
+| `./scripts/ctm logs` | Follow logs |
+| `./scripts/ctm status` | Health |
+
+JSON logs include `download_ms`, `upstream_ms`, `total_ms`, and `in_flight` so you can see CDN vs GPU bottlenecks.
+
+See [AGENTS.md](AGENTS.md) for env knobs, verification, and agent setup.
 
 ## License
 
