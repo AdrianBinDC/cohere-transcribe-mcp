@@ -1,73 +1,121 @@
 # Agents
 
-`cohere-transcribe-mcp` is an HTTP MCP server that POSTs audio to an already-running Cohere Transcribe vLLM endpoint (`COHERE_BASE_URL`). It does **not** load model weights.
+`cohere-transcribe-mcp` is an HTTP MCP server (Go) that fronts an already-running Cohere Transcribe vLLM endpoint (`COHERE_BASE_URL`) and, for `digest` calls only, a local OpenAI-compatible chat-completions endpoint (`MCP_SUMMARIZER_BASE_URL`). It does **not** load or bundle model weights.
 
-Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/ctm up full` for Transcribe 2.0 (`cohere`).
+Default ASR profile is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/ctm up full` for **Transcribe 2.0** (`cohere`).
+
+---
 
 ## Setup (clone → running)
 
-1. Need Docker with GPU access for `asr`; `ffmpeg`/`ffprobe` ship in the MCP image.
-2. From the repo root: `./scripts/ctm up` (or `up full`).
-3. Compose waits until ASR `/health` is healthy before starting MCP (warm cache: tens of seconds to a couple minutes; first weight download longer). Do not call `transcribe` until `curl -fsS http://127.0.0.1:8084/healthz` succeeds.
-4. `curl -fsS http://127.0.0.1:8084/healthz`
-5. Point Hermes at **`http://127.0.0.1:8084/mcp`**.
-6. Call `transcribe` with an `audio_url` from rss-reader (or a local path). Hermes summarizes — `transcribe` only returns transcript text + duration and never summarizes.
-7. Call `captions` only when SRT or WebVTT is needed. It returns caption text and reuses cached word timestamps for 30 days.
-8. Call `digest` only when you want a full summary, an abbreviated summary, and a short-lived (30-minute) MP3 with ads and filler removed. Summarization runs only when `digest` is called and missing from cache.
+1. Prerequisite: Docker with GPU access for `asr`; `ffmpeg` and `ffprobe` ship inside the MCP image.
+2. From the repo root, start the stack: `./scripts/ctm up` (or `./scripts/ctm up full`).
+3. Compose waits until `asr` `/health` is healthy before starting `mcp` (warm HF cache: tens of seconds to a couple minutes; first weight download longer). Do not call MCP tools until `/healthz` passes.
+4. Verify readiness: `curl -fsS http://127.0.0.1:8084/healthz`
+5. Point your MCP client (e.g. Hermes) at **`http://127.0.0.1:8084/mcp`**.
+
+---
+
+## Tool contracts
+
+| Tool | Purpose | ASR request | Summarizer LLM | Cache behavior |
+|---|---|---|---|---|
+| `transcribe` | Raw transcript text + duration | Standard `/v1/audio/transcriptions` | **Never** | Reads/writes `transcripts` (30d) |
+| `captions` | SRT and WebVTT text | `verbose_json` + word timestamps | **Never** | Reads/writes `word_timestamps` (30d) |
+| `digest` | Full summary, abbreviated summary, short-lived MP3 | Reuses `transcripts` & `word_timestamps`; `verbose_json` on miss | **Only when `digest` is called and missing from cache** (thinking off) | Reads/writes `digests` (30d) + MP3 file (30m) |
+
+Keep these invariants intact when changing code:
+
+- `transcribe` must stay text + duration only — never summarize and never request timestamps.
+- `captions` runs only when captions are requested and shares `word_timestamps` with `digest`.
+- `digest` calls the summarizer with thinking disabled (`chat_template_kwargs: {"enable_thinking": false}`) and must never hardcode show names, episode text, or sponsor names.
+
+---
+
+## Cache lifetimes and storage boundaries
+
+All cache keys hash the resolved audio file's SHA-256 plus every setting that changes output (`model`, `language`, `transcript_mode`, and `summarizer_model` for digests).
+
+- **30-day SQLite JSON cache** (`MCP_CACHE_DB`, WAL mode, `MCP_CACHE_TTL_DAYS=30`):
+  - `transcripts` — transcript text + duration/metadata
+  - `word_timestamps` — word-level timing JSON
+  - `digests` — `full_summary`, `abbreviated_summary`, `keep_ranges_json`
+  - **Never store raw audio bytes in SQLite.**
+- **30-minute short-lived MP3 cache** (`MCP_DIGEST_AUDIO_DIR`, `MCP_DIGEST_AUDIO_TTL_MINUTES=30`):
+  - Returned as a file path (`audio_path`), never base64.
+  - Expired MP3s are deleted on demand and by a periodic 1-minute background sweeper.
+  - **Audio-only rebuild rule:** if an MP3 expires while `keep_ranges` are still cached (< 30 days), rebuild **only** the MP3 from the cached keep ranges — do not re-transcribe, re-time, or re-summarize.
+  - Docker Compose bind-mounts `MCP_DIGEST_AUDIO_DIR` at the same path on host and container (`./scripts/ctm up` creates it first so UID 1000 owns it).
+
+---
 
 ## Module map
 
-- `cmd/cohere-transcribe-mcp` — process entrypoint
-- `internal/config` — env loading (`COHERE_*`, `MCP_*`)
-- `internal/server` — `/healthz` + streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`)
-- `internal/captions` — word grouping plus SRT and WebVTT text
-- `internal/digest` — digest orchestration, sentence/keep-range resolution, and 30-minute MP3 store/sweeper
-- `internal/summarizer` — OpenAI-compatible `/v1/chat/completions` client (thinking disabled)
-- `internal/source` — path jail + URL download (redirects)
-- `internal/cohere` — multipart client for `/v1/audio/transcriptions`
-- `internal/media` — `ffprobe` / `ffmpeg` split over size/duration caps, silence detection/snapping, and MP3 cutting
-- `internal/transcribe` — orchestration + `MCP_MAX_IN_FLIGHT` semaphore + cache `Store` port
-- `internal/cache` — SQLite transcript cache adapter (WAL, TTL), word-timestamp JSON, and digest JSON (no raw audio)
-- `scripts/ctm` — Compose launcher (`nano` / `full`)
+| Path | Responsibility |
+|---|---|
+| `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
+| `internal/config` | Environment loading and validation (`COHERE_*`, `MCP_*`) |
+| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`) + MP3 expiry sweeper |
+| `internal/source` | Local path confinement (`MCP_AUDIO_ROOT`) + URL download with redirect cap and consistent `User-Agent` |
+| `internal/cohere` | Multipart client for `/v1/audio/transcriptions` (plain and `verbose_json` word timestamps) |
+| `internal/media` | `ffprobe` probing, `ffmpeg` oversized split, `silencedetect` parsing, silence-edge snapping with word-time fallback, span merge, and MP3 cut/concat |
+| `internal/captions` | Word grouping, split-chunk offset joining, SRT/WebVTT formatting, and caption lint |
+| `internal/summarizer` | Small OpenAI-compatible `/v1/chat/completions` client (thinking disabled) + `/v1/models` auto-detection |
+| `internal/digest` | Digest orchestration, sentence grouping, keep-range resolution, and 30-minute `AudioStore` |
+| `internal/transcribe` | Pipeline orchestration, `MCP_MAX_IN_FLIGHT` semaphore, `Store` port, and `Run` / `Captions` / `Digest` entrypoints |
+| `internal/cache` | Pure-Go SQLite adapter (`modernc.org/sqlite`, WAL, TTL purge) implementing transcript, word, and digest stores |
+| `scripts/ctm` | Compose launcher (`up [nano\|full]`, `down`, `logs`, `status`, `pull`) |
 
-## Env knobs
+---
+
+## Environment knobs
+
+### Core & ASR
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `MCP_LISTEN` | `:8084` | HTTP listen address |
 | `COHERE_BASE_URL` | `http://127.0.0.1:8011` | Upstream vLLM (Compose: `http://asr:8000`) |
-| `COHERE_MODEL` | `cohere-nano` | Default model id |
+| `COHERE_MODEL` | `cohere-nano` | Default ASR model id |
 | `MCP_AUDIO_ROOT` | empty | Optional path jail for local files |
 | `MCP_MAX_IN_FLIGHT` | `8` | Client-side concurrency semaphore |
-| `MCP_MAX_DURATION_S` | `3900` | Split threshold (under vLLM ~4000s) |
-| `MCP_MAX_FILE_SIZE_MB` | `700` | Split threshold |
+| `MCP_MAX_DURATION_S` | `3900` | Split threshold (keep under vLLM decode cap) |
+| `MCP_MAX_FILE_SIZE_MB` | `700` | Split / reject threshold |
 | `MCP_HTTP_TIMEOUT_S` | `600` | Upstream HTTP timeout |
-| `MCP_CACHE` | `1` (on) | Transcript cache; set `0`/`false`/`off` to disable |
+
+### SQLite cache
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_CACHE` | `1` (on) | Enable SQLite cache; set `0`/`false`/`off` to disable |
 | `MCP_CACHE_DB` | `~/.local/share/cohere-transcribe-mcp/cache.db` | SQLite path (Compose: `/data/cache.db`) |
-| `MCP_CACHE_TTL_DAYS` | `30` | Evict JSON cache rows older than N days; `0` = no expiry |
+| `MCP_CACHE_TTL_DAYS` | `30` | Evict JSON rows older than N days (`0` = no expiry) |
+
+### Digest & summarizer
+
+| Variable | Default | Meaning |
+|---|---|---|
 | `MCP_SUMMARIZER_BASE_URL` | `http://127.0.0.1:8000` | Local chat-completions base URL (Compose: `http://host.docker.internal:8000`) |
-| `MCP_SUMMARIZER_MODEL` | empty (auto-detect `/v1/models`) | Default summarizer model id |
+| `MCP_SUMMARIZER_MODEL` | empty | Summarizer model id (auto-detects first `/v1/models` entry if empty) |
 | `MCP_SUMMARIZER_API_KEY` | empty | Optional Bearer token for the summarizer endpoint |
 | `MCP_DIGEST_AUDIO_DIR` | `/tmp/cohere-transcribe-mcp-digest` | Shared directory for short-lived digest MP3s |
 | `MCP_DIGEST_AUDIO_TTL_MINUTES` | `30` | Lifetime of abbreviated MP3 files before deletion |
 
-## Digest cache lifetimes and rules
-
-- **30-day JSON cache** (SQLite, keyed by audio content hash + settings; no raw audio bytes stored): transcript text, word timestamps, full summary, abbreviated summary, and keep ranges.
-- **30-minute MP3 lifetime**: abbreviated MP3 files live in `MCP_DIGEST_AUDIO_DIR` and are deleted after 30 minutes (both on demand and by a periodic background sweeper).
-- **No-repeat-work rule**: summarization runs only when `digest` is requested and missing from cache (`transcribe` never summarizes or requests word timestamps). If a digest MP3 has expired while keep ranges are still cached, only the MP3 is rebuilt from cached keep ranges without re-transcribing, re-timing, or re-summarizing.
+---
 
 ## Model constraints
 
-- No PCM normalize by default — vLLM resamples to 16 kHz mono.
-- Split with `ffmpeg` only over duration/size caps — not Nemotron token math.
-- No diarization, free-form prompts, or stdio transport (HTTP only).
-- Do not bake weights into the MCP image.
+- No PCM normalization before ASR — vLLM resamples to 16 kHz mono internally.
+- Split with `ffmpeg` only when duration or compressed size exceeds caps (not token math).
+- No speaker diarization, free-form ASR prompts, or stdio transport (streamable HTTP only).
+- Do not bake model weights into the MCP image.
 - Run **one** ASR profile at a time on shared GPUs (`nano` vs `full`).
+
+---
 
 ## Long-audio caps (keep these matched)
 
-MCP splits when **either** duration or compressed size exceeds its knobs. vLLM also enforces decode limits independently — raising only one side will still fail.
+MCP splits when **either** duration or compressed size exceeds its knobs. vLLM enforces decode limits independently — raising only one side will still fail.
 
 | Knob | Default | Role |
 |---|---|---|
@@ -77,13 +125,15 @@ MCP splits when **either** duration or compressed size exceeds its knobs. vLLM a
 | `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `700` | ASR max compressed upload |
 | `VLLM_MAX_AUDIO_DECODE_BYTES` | `536870912` (512 MiB) | ASR float32 PCM RAM guard |
 
-Rough math: 16 kHz mono float32 ≈ **64 KB/s** of decoded PCM. So 512 MiB ≈ **~2.2 h** of audio even if duration env is higher. Multi-hour single-request needs **both** a higher duration **and** a higher `VLLM_MAX_AUDIO_DECODE_BYTES` (and matching MCP thresholds). Prefer keeping Spark co-tenant defaults and letting MCP split + parallelize chunks instead of raising caps casually.
+Rough math: 16 kHz mono float32 ≈ **64 KB/s** of decoded PCM, so 512 MiB ≈ **~2.2 h** of audio even if duration env is higher. Multi-hour single-request calls need **both** a higher duration **and** a higher `VLLM_MAX_AUDIO_DECODE_BYTES` (plus matching MCP thresholds). Prefer keeping co-tenant defaults and letting MCP split + parallelize chunks instead of raising caps casually.
 
-`./scripts/ctm status` prints the effective MCP/ASR cap env from Compose.
+Run `./scripts/ctm status` to print the effective MCP and ASR caps from Compose.
+
+---
 
 ## Verification
 
-Tests do **not** need a GPU or live ASR. Before committing or opening a PR:
+Tests do **not** need a GPU, live ASR, or live summarizer. Run before committing or opening a PR:
 
 ```bash
 gofmt -l .   # must print nothing
@@ -96,8 +146,10 @@ actionlint
 docker build -t cohere-transcribe-mcp:ci .
 ```
 
+---
+
 ## Do not publish
 
-- Do not commit large audio files or transcripts.
-- Do not put episode titles, politician names, or partisan show names in commits, PRs, issues, or docs.
+- Do not commit audio files, transcripts, or local experiment output.
+- Do not put real episode titles, politician names, or partisan show names in commits, PRs, issues, or docs (use generic stand-ins such as *Example Podcast* and *Episode 42*).
 - Do not include personal or machine-specific local paths in commits, PRs, issues, or docs.
