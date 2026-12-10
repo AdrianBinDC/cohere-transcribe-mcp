@@ -16,8 +16,10 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/source"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
 
 // Request is the MCP tool input.
@@ -26,6 +28,15 @@ type Request struct {
 	Model          string
 	Language       string
 	TranscriptMode string
+}
+
+// DigestRequest is the MCP tool input for digest.
+type DigestRequest struct {
+	Source          string
+	Model           string
+	Language        string
+	TranscriptMode  string
+	SummarizerModel string
 }
 
 // Result is returned to the MCP client.
@@ -40,12 +51,15 @@ type Result struct {
 
 // Service is the sync transcription pipeline.
 type Service struct {
-	cfg      config.Config
-	log      *slog.Logger
-	client   *cohere.Client
-	store    Store
-	sem      chan struct{}
-	inflight atomic.Int32
+	cfg        config.Config
+	log        *slog.Logger
+	client     *cohere.Client
+	summarizer digest.Summarizer
+	audioStore *digest.AudioStore
+	mediaOps   digest.MediaOps
+	store      Store
+	sem        chan struct{}
+	inflight   atomic.Int32
 }
 
 // New builds a Service with a concurrency semaphore. store may be nil.
@@ -63,9 +77,21 @@ func New(cfg config.Config, log *slog.Logger, store Store) *Service {
 			BaseURL:    cfg.BaseURL,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
 		},
-		store: store,
-		sem:   make(chan struct{}, cfg.MaxInFlight),
+		summarizer: &summarizer.Client{
+			BaseURL:    cfg.SummarizerBaseURL,
+			Model:      cfg.SummarizerModel,
+			APIKey:     cfg.SummarizerAPIKey,
+			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
+		},
+		audioStore: digest.NewAudioStore(cfg.DigestAudioDir, cfg.DigestAudioTTL()),
+		store:      store,
+		sem:        make(chan struct{}, cfg.MaxInFlight),
 	}
+}
+
+// AudioStore returns the short-lived digest MP3 store.
+func (s *Service) AudioStore() *digest.AudioStore {
+	return s.audioStore
 }
 
 type chunkOut struct {
@@ -82,7 +108,53 @@ func (f fileWords) Words(ctx context.Context, path, model, language, transcriptM
 	return f.svc.wordsForFile(ctx, path, model, language, transcriptMode)
 }
 
+func (f fileWords) TranscribeVerbose(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
+	return f.svc.verboseForFile(ctx, path, model, language, transcriptMode)
+}
+
+type transcriptCacheAdapter struct {
+	store       Store
+	source      string
+	contentHash string
+	model       string
+}
+
+func (a transcriptCacheAdapter) GetTranscript(ctx context.Context, key string) (string, float64, bool, error) {
+	if a.store == nil {
+		return "", 0, false, nil
+	}
+	ent, ok, err := a.store.Get(ctx, key)
+	if err != nil || !ok {
+		return "", 0, false, err
+	}
+	return ent.Text, ent.DurationSeconds, true, nil
+}
+
+func (a transcriptCacheAdapter) PutTranscript(ctx context.Context, key, text string, durationS float64, language string) error {
+	if a.store == nil || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return a.store.Put(ctx, Entry{
+		Key:             key,
+		Source:          a.source,
+		ContentHash:     a.contentHash,
+		Text:            text,
+		DurationSeconds: durationS,
+		Language:        language,
+		Model:           a.model,
+		Chunks:          1,
+	})
+}
+
 func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
+	res, err := s.verboseForFile(ctx, path, model, language, transcriptMode)
+	if err != nil {
+		return nil, err
+	}
+	return res.Words, nil
+}
+
+func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
 	probe, err := media.ProbeFile(ctx, path)
 	if err != nil {
 		probe = &media.Probe{}
@@ -108,8 +180,11 @@ func (s *Service) wordsForFile(ctx context.Context, path, model, language, trans
 
 	chunks := make([][]captions.Word, len(files))
 	durations := make([]float64, len(files))
+	texts := make([]string, 0, len(files))
+	var totalDur float64
+	var lang string
 	for i, f := range files {
-		words, err := s.client.TranscribeWords(ctx, cohere.TranscribeRequest{
+		res, err := s.client.TranscribeVerbose(ctx, cohere.TranscribeRequest{
 			FilePath:       f,
 			Model:          model,
 			Language:       language,
@@ -118,15 +193,112 @@ func (s *Service) wordsForFile(ctx context.Context, path, model, language, trans
 		if err != nil {
 			return nil, err
 		}
-		chunks[i] = words
-		if part, err := media.ProbeFile(ctx, f); err == nil {
-			durations[i] = part.DurationS
+		chunks[i] = res.Words
+		if t := strings.TrimSpace(res.Text); t != "" {
+			texts = append(texts, t)
+		}
+		if res.Language != "" {
+			lang = res.Language
+		}
+		dur := res.Duration
+		if part, err := media.ProbeFile(ctx, f); err == nil && part.DurationS > 0 {
+			dur = part.DurationS
+		}
+		durations[i] = dur
+		totalDur += dur
+	}
+	if totalDur == 0 && probe != nil {
+		totalDur = probe.DurationS
+	}
+	var words []captions.Word
+	if len(files) == 1 {
+		words = chunks[0]
+	} else {
+		words = captions.JoinChunks(chunks, durations)
+	}
+	return &digest.TranscriptData{
+		Text:            strings.TrimSpace(strings.Join(texts, " ")),
+		DurationSeconds: totalDur,
+		Language:        lang,
+		Words:           words,
+	}, nil
+}
+
+// Digest builds a full summary, abbreviated summary, and short-lived (30m) MP3.
+func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result, error) {
+	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
+	start := time.Now()
+
+	model := req.Model
+	if model == "" {
+		model = s.cfg.Model
+	}
+	resolved, err := source.Resolve(ctx, req.Source, source.Options{
+		AudioRoot:     s.cfg.AudioRoot,
+		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+	})
+	if err != nil {
+		s.log.Error("digest", "request_id", requestID, "stage", "resolve", "err", err)
+		return nil, err
+	}
+	defer resolved.Cleanup()
+
+	contentHash, err := hashFile(resolved.Path)
+	if err != nil {
+		return nil, err
+	}
+	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
+
+	var wordCache captions.WordCache
+	if wc, ok := s.store.(captions.WordCache); ok {
+		wordCache = wc
+	}
+	var digestStore digest.Store
+	if ds, ok := s.store.(digest.Store); ok {
+		digestStore = ds
+	}
+	var transcriptCache digest.TranscriptCache
+	if s.store != nil {
+		transcriptCache = transcriptCacheAdapter{
+			store:       s.store,
+			source:      req.Source,
+			contentHash: contentHash,
+			model:       model,
 		}
 	}
-	if len(files) == 1 {
-		return chunks[0], nil
+
+	out, err := digest.Run(ctx, digest.Request{
+		Path:            resolved.Path,
+		ContentHash:     contentHash,
+		TranscriptKey:   transcriptKey,
+		Model:           model,
+		Language:        req.Language,
+		TranscriptMode:  req.TranscriptMode,
+		SummarizerModel: req.SummarizerModel,
+		Transcripts:     transcriptCache,
+		Words:           wordCache,
+		Digests:         digestStore,
+		Audio:           s.audioStore,
+		ASR:             fileWords{svc: s},
+		Summarizer:      s.summarizer,
+		Media:           s.mediaOps,
+	})
+	if err != nil {
+		s.log.Error("digest", "request_id", requestID, "err", err)
+		return nil, err
 	}
-	return captions.JoinChunks(chunks, durations), nil
+	s.log.Info("digest done",
+		"request_id", requestID,
+		"source_kind", resolved.SourceKind,
+		"host", resolved.Host,
+		"orig_duration_s", out.OriginalDurationSeconds,
+		"abbrev_duration_s", out.AbbreviatedDurationSeconds,
+		"keep_ranges", len(out.KeepRanges),
+		"audio_cache_hit", out.CacheHits.Audio,
+		"summary_cache_hit", out.CacheHits.FullSummary,
+		"total_ms", time.Since(start).Milliseconds(),
+	)
+	return out, nil
 }
 
 // Captions returns SRT and VTT for one source, reusing cached word timestamps.

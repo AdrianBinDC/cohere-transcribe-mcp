@@ -17,6 +17,9 @@ import (
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
 
 type memStore struct {
@@ -327,5 +330,219 @@ func TestTranscribeDoesNotRequestTimestamps(t *testing.T) {
 	}
 	if out.Text != "hi there" {
 		t.Fatalf("text=%q", out.Text)
+	}
+}
+
+type fullMemStore struct {
+	wordMem
+	digests map[string]digest.Record
+}
+
+func (f *fullMemStore) GetDigest(_ context.Context, key string) (digest.Record, bool, error) {
+	rec, ok := f.digests[key]
+	return rec, ok, nil
+}
+
+func (f *fullMemStore) PutDigest(_ context.Context, key string, rec digest.Record) error {
+	if f.digests == nil {
+		f.digests = map[string]digest.Record{}
+	}
+	f.digests[key] = rec
+	return nil
+}
+
+type stubMediaOps struct {
+	cutCalls int
+	now      func() time.Time
+}
+
+func (s *stubMediaOps) Probe(_ context.Context, path string) (*media.Probe, error) {
+	if filepath.Ext(path) == ".mp3" {
+		return &media.Probe{DurationS: 2.0}, nil
+	}
+	return &media.Probe{DurationS: 10.0}, nil
+}
+
+func (s *stubMediaOps) DetectSilence(_ context.Context, _ string) ([]media.Span, error) {
+	return nil, nil
+}
+
+func (s *stubMediaOps) CutAndJoinMP3(_ context.Context, _ string, _ []media.Span, destPath string) error {
+	s.cutCalls++
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(destPath, []byte("ID3-short"), 0o600); err != nil {
+		return err
+	}
+	if s.now != nil {
+		ts := s.now()
+		_ = os.Chtimes(destPath, ts, ts)
+	}
+	return nil
+}
+
+func TestTranscribeDoesNotCallSummarizer(t *testing.T) {
+	var sumCalls atomic.Int32
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sumCalls.Add(1)
+		http.Error(w, "summarizer must not be called", http.StatusInternalServerError)
+	}))
+	defer sumSrv.Close()
+
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": "Example Podcast Episode 42.", "duration": 5.0, "language": "en"})
+	}))
+	defer asrSrv.Close()
+
+	f := filepath.Join(t.TempDir(), "ep42.wav")
+	if err := os.WriteFile(f, []byte("RIFF-ep42"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		BaseURL:               asrSrv.URL,
+		Model:                 "cohere-nano",
+		MaxInFlight:           2,
+		HTTPTimeout:           time.Minute,
+		MaxDurationS:          3900,
+		MaxFileSizeMB:         700,
+		SummarizerBaseURL:     sumSrv.URL,
+		SummarizerModel:       "local-llm",
+		DigestAudioDir:        t.TempDir(),
+		DigestAudioTTLMinutes: 30,
+	}
+	svc := New(cfg, slog.Default(), &fullMemStore{})
+	svc.client.HTTPClient = asrSrv.Client()
+
+	out, err := svc.Run(context.Background(), Request{Source: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "Example Podcast Episode 42." {
+		t.Fatalf("text=%q", out.Text)
+	}
+	if sumCalls.Load() != 0 {
+		t.Fatalf("transcribe called summarizer %d times", sumCalls.Load())
+	}
+}
+
+func TestDigestEndToEndCacheReuseAndMP3Expiry(t *testing.T) {
+	var asrCalls, sumCalls atomic.Int32
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asrCalls.Add(1)
+		_ = r.ParseMultipartForm(1 << 20)
+		if r.FormValue("response_format") != "verbose_json" {
+			t.Errorf("expected verbose_json on digest ASR call")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "Welcome to Example Podcast. Sponsor read here. Main claim with key detail.",
+			"duration": 10.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "Welcome", "start": 0.0, "end": 0.4},
+				{"word": "to", "start": 0.45, "end": 0.6},
+				{"word": "Example", "start": 0.65, "end": 1.0},
+				{"word": "Podcast.", "start": 1.05, "end": 1.5},
+				{"word": "Sponsor", "start": 2.0, "end": 2.5},
+				{"word": "read", "start": 2.6, "end": 3.0},
+				{"word": "here.", "start": 3.1, "end": 3.6},
+				{"word": "Main", "start": 5.0, "end": 5.4},
+				{"word": "claim", "start": 5.5, "end": 6.0},
+				{"word": "with", "start": 6.1, "end": 6.4},
+				{"word": "key", "start": 6.5, "end": 6.8},
+				{"word": "detail.", "start": 6.9, "end": 7.5},
+			},
+		})
+	}))
+	defer asrSrv.Close()
+
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := sumCalls.Add(1)
+		var content string
+		switch n {
+		case 1:
+			content = "Full summary of Episode 42."
+		case 2:
+			content = `[{"first": 2, "last": 2, "reason": "Main claim and key detail."}]`
+		default:
+			content = "Abbreviated summary of kept claims."
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": content}},
+			},
+		})
+	}))
+	defer sumSrv.Close()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	f := filepath.Join(t.TempDir(), "ep42.wav")
+	if err := os.WriteFile(f, []byte("RIFF-digest-42"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &fullMemStore{}
+	cfg := config.Config{
+		BaseURL:               asrSrv.URL,
+		Model:                 "cohere-nano",
+		MaxInFlight:           2,
+		HTTPTimeout:           time.Minute,
+		MaxDurationS:          3900,
+		MaxFileSizeMB:         700,
+		SummarizerBaseURL:     sumSrv.URL,
+		SummarizerModel:       "local-llm",
+		DigestAudioDir:        filepath.Join(t.TempDir(), "digest"),
+		DigestAudioTTLMinutes: 30,
+	}
+	svc := New(cfg, slog.Default(), store)
+	svc.client.HTTPClient = asrSrv.Client()
+	svc.summarizer = &summarizer.Client{BaseURL: sumSrv.URL, Model: "local-llm", HTTPClient: sumSrv.Client()}
+	svc.audioStore.Now = clock
+	stubMedia := &stubMediaOps{now: clock}
+	svc.mediaOps = stubMedia
+
+	first, err := svc.Digest(context.Background(), DigestRequest{Source: f})
+	if err != nil {
+		t.Fatalf("first digest: %v", err)
+	}
+	if first.FullSummary != "Full summary of Episode 42." || first.AbbreviatedSummary != "Abbreviated summary of kept claims." {
+		t.Fatalf("first=%+v", first)
+	}
+	if asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 1 {
+		t.Fatalf("cold counts: asr=%d sum=%d cut=%d", asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
+	}
+
+	// Plain transcribe reuses cached transcript without touching ASR or summarizer.
+	tr, err := svc.Run(context.Background(), Request{Source: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tr.CacheHit || asrCalls.Load() != 1 || sumCalls.Load() != 3 {
+		t.Fatalf("expected transcribe cache hit: tr=%+v asr=%d sum=%d", tr, asrCalls.Load(), sumCalls.Load())
+	}
+
+	// Second digest within 30 minutes hits both JSON and MP3 caches.
+	now = now.Add(5 * time.Minute)
+	second, err := svc.Digest(context.Background(), DigestRequest{Source: f})
+	if err != nil {
+		t.Fatalf("second digest: %v", err)
+	}
+	if !second.CacheHits.Audio || !second.CacheHits.FullSummary || asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 1 {
+		t.Fatalf("second=%+v asr=%d sum=%d cut=%d", second, asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
+	}
+
+	// After 31 minutes, MP3 expires and is rebuilt from cached keep ranges with zero ASR/summarizer calls.
+	now = now.Add(26 * time.Minute)
+	third, err := svc.Digest(context.Background(), DigestRequest{Source: f})
+	if err != nil {
+		t.Fatalf("third digest: %v", err)
+	}
+	if third.CacheHits.Audio || !third.CacheHits.KeepRanges || !third.CacheHits.FullSummary || !third.CacheHits.AbbreviatedSummary {
+		t.Fatalf("third=%+v", third)
+	}
+	if asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 2 {
+		t.Fatalf("rebuild counts: asr=%d sum=%d cut=%d", asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
 	}
 }

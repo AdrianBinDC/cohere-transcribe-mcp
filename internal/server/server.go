@@ -33,6 +33,14 @@ type transcribeArgs struct {
 	TranscriptMode string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
 }
 
+type digestArgs struct {
+	Source          string `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Model           string `json:"model,omitempty" jsonschema:"upstream ASR model id (default cohere-nano)"`
+	Language        string `json:"language,omitempty" jsonschema:"optional ISO language code or auto"`
+	TranscriptMode  string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
+	SummarizerModel string `json:"summarizer_model,omitempty" jsonschema:"optional local summarizer model id (default MCP_SUMMARIZER_MODEL or auto-detected)"`
+}
+
 // New builds an HTTP server with /healthz and /mcp.
 func New(cfg config.Config, log *slog.Logger) *Server {
 	if log == nil {
@@ -69,6 +77,10 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 		Name:        "captions",
 		Description: "Build SRT and WebVTT captions from word timestamps. Reuses cached timestamps when present. Does not change transcribe.",
 	}, s.handleCaptions)
+	mcp.AddTool(mcpServer, &mcp.Tool{
+		Name:        "digest",
+		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
+	}, s.handleDigest)
 
 	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
@@ -76,6 +88,26 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	s.mux.Handle("/mcp", handler)
 	s.mux.Handle("/mcp/", handler)
 	return s
+}
+
+func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, any, error) {
+	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
+		Source:          args.Source,
+		Model:           args.Model,
+		Language:        args.Language,
+		TranscriptMode:  args.TranscriptMode,
+		SummarizerModel: args.SummarizerModel,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+			IsError: true,
+		}, nil, nil
+	}
+	payload, _ := json.MarshalIndent(out, "", "  ")
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
+	}, out, nil
 }
 
 func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, any, error) {
@@ -134,6 +166,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 // ListenAndServe starts the HTTP listener on cfg.Listen.
 func (s *Server) ListenAndServe() error {
+	sweepCtx, cancelSweep := context.WithCancel(context.Background())
+	defer cancelSweep()
+	if audio := s.svc.AudioStore(); audio != nil {
+		_, _ = audio.CleanupExpired()
+		audio.StartSweeper(sweepCtx, time.Minute)
+	}
 	s.log.Info("listening",
 		"addr", s.cfg.Listen,
 		"cohere_base_url", s.cfg.BaseURL,
@@ -142,6 +180,9 @@ func (s *Server) ListenAndServe() error {
 		"cache_enabled", s.cacheReady,
 		"cache_db", s.cfg.CacheDB,
 		"cache_ttl_days", s.cfg.CacheTTLDays,
+		"summarizer_base_url", s.cfg.SummarizerBaseURL,
+		"digest_audio_dir", s.cfg.DigestAudioDir,
+		"digest_audio_ttl_min", s.cfg.DigestAudioTTLMinutes,
 	)
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,

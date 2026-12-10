@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
 	// Register the pure-Go SQLite driver with database/sql (no CGO).
@@ -65,6 +66,14 @@ CREATE TABLE IF NOT EXISTS word_timestamps (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_word_timestamps_created_at ON word_timestamps(created_at);
+CREATE TABLE IF NOT EXISTS digests (
+	cache_key TEXT PRIMARY KEY,
+	full_summary TEXT NOT NULL DEFAULT '',
+	abbreviated_summary TEXT NOT NULL DEFAULT '',
+	keep_ranges_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);
 `
 	if _, err := sqlDB.Exec(schema); err != nil {
 		_ = sqlDB.Close()
@@ -100,6 +109,64 @@ func (db *DB) PurgeExpired(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cache: purge words: %w", err)
 	}
+	_, err = db.sql.ExecContext(ctx, `DELETE FROM digests WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge digests: %w", err)
+	}
+	return nil
+}
+
+// GetDigest returns cached digest JSON fields when present and fresh.
+func (db *DB) GetDigest(ctx context.Context, key string) (digest.Record, bool, error) {
+	var rec digest.Record
+	var rangesRaw string
+	var createdAt int64
+	err := db.sql.QueryRowContext(ctx, `
+SELECT full_summary, abbreviated_summary, keep_ranges_json, created_at
+FROM digests WHERE cache_key = ?`, key).Scan(&rec.FullSummary, &rec.AbbreviatedSummary, &rangesRaw, &createdAt)
+	if err == sql.ErrNoRows {
+		return digest.Record{}, false, nil
+	}
+	if err != nil {
+		return digest.Record{}, false, fmt.Errorf("cache: get digest: %w", err)
+	}
+	if db.ttl > 0 && createdAt < time.Now().Add(-db.ttl).Unix() {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM digests WHERE cache_key = ?`, key)
+		return digest.Record{}, false, nil
+	}
+	if strings.TrimSpace(rangesRaw) != "" {
+		if err := json.Unmarshal([]byte(rangesRaw), &rec.KeepRanges); err != nil {
+			return digest.Record{}, false, fmt.Errorf("cache: decode keep_ranges: %w", err)
+		}
+	}
+	if strings.TrimSpace(rec.FullSummary) == "" && strings.TrimSpace(rec.AbbreviatedSummary) == "" && len(rec.KeepRanges) == 0 {
+		return digest.Record{}, false, nil
+	}
+	return rec, true, nil
+}
+
+// PutDigest stores digest summaries and keep ranges as JSON. Raw audio is never stored.
+func (db *DB) PutDigest(ctx context.Context, key string, rec digest.Record) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("cache: put digest: empty key")
+	}
+	rangesRaw, err := json.Marshal(rec.KeepRanges)
+	if err != nil {
+		return fmt.Errorf("cache: encode keep_ranges: %w", err)
+	}
+	_, err = db.sql.ExecContext(ctx, `
+INSERT INTO digests (cache_key, full_summary, abbreviated_summary, keep_ranges_json, created_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	full_summary=excluded.full_summary,
+	abbreviated_summary=excluded.abbreviated_summary,
+	keep_ranges_json=excluded.keep_ranges_json,
+	created_at=excluded.created_at
+`, key, rec.FullSummary, rec.AbbreviatedSummary, string(rangesRaw), time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("cache: put digest: %w", err)
+	}
+	_ = db.PurgeExpired(ctx)
 	return nil
 }
 

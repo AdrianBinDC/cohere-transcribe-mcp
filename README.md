@@ -38,6 +38,16 @@ Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 - A second captions call for the same audio reuses those timestamps and skips a new timestamp request
 - Runs only when captions are requested
 
+`digest(source, model?, language?, transcript_mode?, summarizer_model?)`
+
+- Builds a full summary of the original transcript, an abbreviated summary of the kept material, and a short-lived speech MP3 with ads, sponsor reads, previews, and filler removed
+- Calls the configured local chat-completions endpoint (`MCP_SUMMARIZER_BASE_URL`, thinking disabled) only when `digest` is requested and the needed summary or keep ranges are missing from cache; plain `transcribe` never summarizes
+- Returns JSON: `full_summary`, `abbreviated_summary`, `audio_path`, `audio_expires_at`, `original_duration_seconds`, `abbreviated_duration_seconds`, `removed_duration_seconds`, `keep_ranges`, `model`, `summarizer_model`, `cache_hits`
+- Cache lifetimes:
+  - **30 days** (SQLite JSON, no raw audio stored): transcript text, word timestamps, full summary, abbreviated summary, and keep ranges
+  - **30 minutes** (short-lived file on disk): abbreviated MP3 at `audio_path`, automatically deleted after expiry
+- No-repeat-work rule: a repeat `digest` within 30 minutes reuses cached JSON and the existing MP3 without calling ASR or the summarizer; if the MP3 has expired (> 30 minutes) while keep ranges are still cached (< 30 days), only the MP3 is rebuilt from the cached keep ranges without re-transcribing, re-timing, or re-summarizing
+
 ## Ops
 
 | Command | Meaning |

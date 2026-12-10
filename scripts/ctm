@@ -43,6 +43,7 @@ cmd="${1:-}"
 case "$cmd" in
   up)
     profile="${2:-nano}"
+    mkdir -p "${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}"
     compose "$profile" up --build -d
     echo "profile=$profile"
     echo "MCP health: http://127.0.0.1:8084/healthz"

@@ -17,6 +17,11 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_CACHE", "")
 	t.Setenv("MCP_CACHE_DB", "")
 	t.Setenv("MCP_CACHE_TTL_DAYS", "")
+	t.Setenv("MCP_SUMMARIZER_BASE_URL", "")
+	t.Setenv("MCP_SUMMARIZER_MODEL", "")
+	t.Setenv("MCP_SUMMARIZER_API_KEY", "")
+	t.Setenv("MCP_DIGEST_AUDIO_DIR", "")
+	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -45,6 +50,18 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.CacheDB == "" || !strings.HasSuffix(cfg.CacheDB, "cohere-transcribe-mcp/cache.db") {
 		t.Fatalf("CacheDB=%q", cfg.CacheDB)
+	}
+	if cfg.SummarizerBaseURL != "http://127.0.0.1:8000" {
+		t.Fatalf("SummarizerBaseURL=%q", cfg.SummarizerBaseURL)
+	}
+	if cfg.SummarizerModel != "" {
+		t.Fatalf("SummarizerModel=%q", cfg.SummarizerModel)
+	}
+	if cfg.DigestAudioDir == "" || !strings.HasSuffix(cfg.DigestAudioDir, "cohere-transcribe-mcp-digest") {
+		t.Fatalf("DigestAudioDir=%q", cfg.DigestAudioDir)
+	}
+	if cfg.DigestAudioTTL() != 30*time.Minute {
+		t.Fatalf("DigestAudioTTL=%v", cfg.DigestAudioTTL())
 	}
 }
 
@@ -75,5 +92,12 @@ func TestLoadRejectsBadInFlight(t *testing.T) {
 	t.Setenv("MCP_MAX_IN_FLIGHT", "0")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for MCP_MAX_IN_FLIGHT=0")
+	}
+}
+
+func TestLoadRejectsBadDigestAudioTTL(t *testing.T) {
+	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for MCP_DIGEST_AUDIO_TTL_MINUTES=0")
 	}
 }

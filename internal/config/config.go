@@ -12,39 +12,55 @@ import (
 
 // Config holds runtime settings for the MCP HTTP server and Cohere upstream.
 type Config struct {
-	Listen        string
-	BaseURL       string
-	Model         string
-	AudioRoot     string
-	MaxInFlight   int
-	HTTPTimeout   time.Duration
-	MaxDurationS  float64
-	MaxFileSizeMB int64
-	CacheEnabled  bool
-	CacheDB       string
-	CacheTTLDays  int
+	Listen                string
+	BaseURL               string
+	Model                 string
+	AudioRoot             string
+	MaxInFlight           int
+	HTTPTimeout           time.Duration
+	MaxDurationS          float64
+	MaxFileSizeMB         int64
+	CacheEnabled          bool
+	CacheDB               string
+	CacheTTLDays          int
+	SummarizerBaseURL     string
+	SummarizerModel       string
+	SummarizerAPIKey      string
+	DigestAudioDir        string
+	DigestAudioTTLMinutes int
 }
 
 // Load reads configuration from environment variables with safe defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		Listen:        getenv("MCP_LISTEN", ":8084"),
-		BaseURL:       strings.TrimRight(getenv("COHERE_BASE_URL", "http://127.0.0.1:8011"), "/"),
-		Model:         getenv("COHERE_MODEL", "cohere-nano"),
-		AudioRoot:     getenv("MCP_AUDIO_ROOT", ""),
-		MaxInFlight:   getenvInt("MCP_MAX_IN_FLIGHT", 8),
-		HTTPTimeout:   time.Duration(getenvInt("MCP_HTTP_TIMEOUT_S", 600)) * time.Second,
-		MaxDurationS:  getenvFloat("MCP_MAX_DURATION_S", 3900),
-		MaxFileSizeMB: int64(getenvInt("MCP_MAX_FILE_SIZE_MB", 700)),
-		CacheEnabled:  getenvBool("MCP_CACHE", true),
-		CacheDB:       getenv("MCP_CACHE_DB", ""),
-		CacheTTLDays:  getenvInt("MCP_CACHE_TTL_DAYS", 30),
+		Listen:                getenv("MCP_LISTEN", ":8084"),
+		BaseURL:               strings.TrimRight(getenv("COHERE_BASE_URL", "http://127.0.0.1:8011"), "/"),
+		Model:                 getenv("COHERE_MODEL", "cohere-nano"),
+		AudioRoot:             getenv("MCP_AUDIO_ROOT", ""),
+		MaxInFlight:           getenvInt("MCP_MAX_IN_FLIGHT", 8),
+		HTTPTimeout:           time.Duration(getenvInt("MCP_HTTP_TIMEOUT_S", 600)) * time.Second,
+		MaxDurationS:          getenvFloat("MCP_MAX_DURATION_S", 3900),
+		MaxFileSizeMB:         int64(getenvInt("MCP_MAX_FILE_SIZE_MB", 700)),
+		CacheEnabled:          getenvBool("MCP_CACHE", true),
+		CacheDB:               getenv("MCP_CACHE_DB", ""),
+		CacheTTLDays:          getenvInt("MCP_CACHE_TTL_DAYS", 30),
+		SummarizerBaseURL:     strings.TrimRight(getenv("MCP_SUMMARIZER_BASE_URL", "http://127.0.0.1:8000"), "/"),
+		SummarizerModel:       strings.TrimSpace(getenv("MCP_SUMMARIZER_MODEL", "")),
+		SummarizerAPIKey:      strings.TrimSpace(getenv("MCP_SUMMARIZER_API_KEY", "")),
+		DigestAudioDir:        strings.TrimSpace(getenv("MCP_DIGEST_AUDIO_DIR", "")),
+		DigestAudioTTLMinutes: getenvInt("MCP_DIGEST_AUDIO_TTL_MINUTES", 30),
 	}
 	if cfg.CacheDB == "" {
 		cfg.CacheDB = defaultCacheDB()
 	}
+	if cfg.DigestAudioDir == "" {
+		cfg.DigestAudioDir = defaultDigestAudioDir()
+	}
 	if cfg.CacheTTLDays < 0 {
 		return Config{}, fmt.Errorf("MCP_CACHE_TTL_DAYS must be >= 0")
+	}
+	if cfg.DigestAudioTTLMinutes < 1 {
+		return Config{}, fmt.Errorf("MCP_DIGEST_AUDIO_TTL_MINUTES must be >= 1")
 	}
 	if cfg.MaxInFlight < 1 {
 		return Config{}, fmt.Errorf("MCP_MAX_IN_FLIGHT must be >= 1")
@@ -64,6 +80,18 @@ func (c Config) CacheTTL() time.Duration {
 		return 0
 	}
 	return time.Duration(c.CacheTTLDays) * 24 * time.Hour
+}
+
+// DigestAudioTTL returns the short-lived digest MP3 lifetime.
+func (c Config) DigestAudioTTL() time.Duration {
+	if c.DigestAudioTTLMinutes <= 0 {
+		return 30 * time.Minute
+	}
+	return time.Duration(c.DigestAudioTTLMinutes) * time.Minute
+}
+
+func defaultDigestAudioDir() string {
+	return filepath.Join(os.TempDir(), "cohere-transcribe-mcp-digest")
 }
 
 func defaultCacheDB() string {
