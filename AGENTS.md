@@ -45,6 +45,22 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 - Do not bake weights into the MCP image.
 - Run **one** ASR profile at a time on shared GPUs (`nano` vs `full`).
 
+## Long-audio caps (keep these matched)
+
+MCP splits when **either** duration or compressed size exceeds its knobs. vLLM also enforces decode limits independently — raising only one side will still fail.
+
+| Knob | Default | Role |
+|---|---|---|
+| `MCP_MAX_DURATION_S` | `3900` | MCP split threshold (keep under ASR duration) |
+| `MCP_MAX_FILE_SIZE_MB` | `700` | MCP split / reject threshold |
+| `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `4000` | ASR max decoded seconds per request (~66.7 min) |
+| `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `700` | ASR max compressed upload |
+| `VLLM_MAX_AUDIO_DECODE_BYTES` | `536870912` (512 MiB) | ASR float32 PCM RAM guard |
+
+Rough math: 16 kHz mono float32 ≈ **64 KB/s** of decoded PCM. So 512 MiB ≈ **~2.2 h** of audio even if duration env is higher. Multi-hour single-request needs **both** a higher duration **and** a higher `VLLM_MAX_AUDIO_DECODE_BYTES` (and matching MCP thresholds). Prefer keeping Spark co-tenant defaults and letting MCP split + parallelize chunks instead of raising caps casually.
+
+`./scripts/ctm status` prints the effective MCP/ASR cap env from Compose.
+
 ## Verification
 
 Tests do **not** need a GPU or live ASR. Before committing or opening a PR:
