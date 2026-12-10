@@ -1,0 +1,374 @@
+package digest
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
+)
+
+type memTranscripts struct {
+	text map[string]string
+	dur  map[string]float64
+	puts int
+}
+
+func (m *memTranscripts) GetTranscript(_ context.Context, key string) (string, float64, bool, error) {
+	t, ok := m.text[key]
+	return t, m.dur[key], ok, nil
+}
+
+func (m *memTranscripts) PutTranscript(_ context.Context, key, text string, durationS float64, _ string) error {
+	if m.text == nil {
+		m.text = map[string]string{}
+		m.dur = map[string]float64{}
+	}
+	m.text[key] = text
+	m.dur[key] = durationS
+	m.puts++
+	return nil
+}
+
+type memWords struct {
+	words map[string][]captions.Word
+	puts  int
+}
+
+func (m *memWords) GetWords(_ context.Context, key string) ([]captions.Word, bool, error) {
+	w, ok := m.words[key]
+	return w, ok, nil
+}
+
+func (m *memWords) PutWords(_ context.Context, key string, words []captions.Word) error {
+	if m.words == nil {
+		m.words = map[string][]captions.Word{}
+	}
+	m.words[key] = words
+	m.puts++
+	return nil
+}
+
+type memDigests struct {
+	recs map[string]Record
+	puts int
+}
+
+func (m *memDigests) GetDigest(_ context.Context, key string) (Record, bool, error) {
+	r, ok := m.recs[key]
+	return r, ok, nil
+}
+
+func (m *memDigests) PutDigest(_ context.Context, key string, rec Record) error {
+	if m.recs == nil {
+		m.recs = map[string]Record{}
+	}
+	m.recs[key] = rec
+	m.puts++
+	return nil
+}
+
+type fakeASR struct {
+	calls int
+	data  *TranscriptData
+}
+
+func (f *fakeASR) TranscribeVerbose(_ context.Context, _, _, _, _ string) (*TranscriptData, error) {
+	f.calls++
+	return f.data, nil
+}
+
+type fakeSummarizer struct {
+	model         string
+	fullCalls     int
+	keepCalls     int
+	abbrevCalls   int
+	fullText      string
+	abbrevText    string
+	selections    []summarizer.KeepSelection
+	lastKeptInput string
+}
+
+func (f *fakeSummarizer) ResolveModel(_ context.Context, override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	return f.model, nil
+}
+
+func (f *fakeSummarizer) FullSummary(_ context.Context, _, _ string) (string, error) {
+	f.fullCalls++
+	return f.fullText, nil
+}
+
+func (f *fakeSummarizer) ChooseKeepRanges(_ context.Context, _, _ string, _ []summarizer.Sentence) ([]summarizer.KeepSelection, error) {
+	f.keepCalls++
+	return f.selections, nil
+}
+
+func (f *fakeSummarizer) AbbreviatedSummary(_ context.Context, _, keptText string) (string, error) {
+	f.abbrevCalls++
+	f.lastKeptInput = keptText
+	return f.abbrevText, nil
+}
+
+type fakeMedia struct {
+	origDuration float64
+	cutDuration  float64
+	silence      []media.Span
+	silenceErr   error
+	cutCalls     int
+	lastKeeps    []media.Span
+	now          func() time.Time
+}
+
+func (f *fakeMedia) Probe(_ context.Context, path string) (*media.Probe, error) {
+	if filepath.Ext(path) == ".mp3" {
+		return &media.Probe{DurationS: f.cutDuration}, nil
+	}
+	return &media.Probe{DurationS: f.origDuration}, nil
+}
+
+func (f *fakeMedia) DetectSilence(_ context.Context, _ string) ([]media.Span, error) {
+	if f.silenceErr != nil {
+		return nil, f.silenceErr
+	}
+	return f.silence, nil
+}
+
+func (f *fakeMedia) CutAndJoinMP3(_ context.Context, _ string, keeps []media.Span, destPath string) error {
+	f.cutCalls++
+	f.lastKeeps = append([]media.Span(nil), keeps...)
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(destPath, []byte("ID3-fake-mp3"), 0o600); err != nil {
+		return err
+	}
+	if f.now != nil {
+		ts := f.now()
+		_ = os.Chtimes(destPath, ts, ts)
+	}
+	return nil
+}
+
+func sampleWords() []captions.Word {
+	return []captions.Word{
+		{Word: "Welcome", Start: 0.0, End: 0.4},
+		{Word: "back.", Start: 0.5, End: 1.0},
+		{Word: "Buy", Start: 2.0, End: 2.4},
+		{Word: "widgets", Start: 2.5, End: 3.0},
+		{Word: "today.", Start: 3.1, End: 3.8},
+		{Word: "Battery", Start: 5.0, End: 5.5},
+		{Word: "costs", Start: 5.6, End: 6.0},
+		{Word: "fell", Start: 6.1, End: 6.4},
+		{Word: "again.", Start: 6.5, End: 7.0},
+	}
+}
+
+func TestDigestCacheHitsAndExpiredMP3Rebuild(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	audioDir := filepath.Join(t.TempDir(), "digest-audio")
+	audioStore := NewAudioStore(audioDir, 30*time.Minute)
+	audioStore.Now = clock
+
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	transcripts := &memTranscripts{}
+	words := &memWords{}
+	digests := &memDigests{}
+	asr := &fakeASR{
+		data: &TranscriptData{
+			Text:            "Welcome back. Buy widgets today. Battery costs fell again.",
+			DurationSeconds: 10.0,
+			Language:        "en",
+			Words:           sampleWords(),
+		},
+	}
+	sum := &fakeSummarizer{
+		model:      "local-llm",
+		fullText:   "Full summary of Episode 42.",
+		abbrevText: "Short summary of kept claims.",
+		selections: []summarizer.KeepSelection{
+			{First: 0, Last: 0, HasIndices: true, Reason: "Short hello."},
+			{First: 2, Last: 2, HasIndices: true, Reason: "Main claim."},
+		},
+	}
+	med := &fakeMedia{
+		origDuration: 10.0,
+		cutDuration:  3.0,
+		silence: []media.Span{
+			{Start: 4.5, End: 4.9},
+			{Start: 7.1, End: 7.5},
+		},
+		now: clock,
+	}
+
+	req := Request{
+		Path:          srcPath,
+		ContentHash:   "hash-ep-42",
+		TranscriptKey: "tkey-42",
+		Model:         "cohere-nano",
+		Transcripts:   transcripts,
+		Words:         words,
+		Digests:       digests,
+		Audio:         audioStore,
+		ASR:           asr,
+		Summarizer:    sum,
+		Media:         med,
+	}
+
+	// 1. Cold run: computes everything and caches JSON + MP3.
+	first, err := Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	if first.FullSummary != "Full summary of Episode 42." || first.AbbreviatedSummary != "Short summary of kept claims." {
+		t.Fatalf("unexpected summaries: %+v", first)
+	}
+	if first.AudioPath == "" {
+		t.Fatal("expected AudioPath")
+	}
+	if _, err := os.Stat(first.AudioPath); err != nil {
+		t.Fatalf("audio file missing: %v", err)
+	}
+	if asr.calls != 1 || sum.fullCalls != 1 || sum.keepCalls != 1 || sum.abbrevCalls != 1 || med.cutCalls != 1 {
+		t.Fatalf("cold calls: asr=%d full=%d keep=%d abbrev=%d cut=%d",
+			asr.calls, sum.fullCalls, sum.keepCalls, sum.abbrevCalls, med.cutCalls)
+	}
+	if first.CacheHits.FullSummary || first.CacheHits.KeepRanges || first.CacheHits.AbbreviatedSummary || first.CacheHits.Audio {
+		t.Fatalf("cold run should not report digest cache hits: %+v", first.CacheHits)
+	}
+	// Verify kept text dropped the ad sentence ("Buy widgets today.").
+	if sum.lastKeptInput != "Welcome back. Battery costs fell again." {
+		t.Fatalf("kept text=%q", sum.lastKeptInput)
+	}
+
+	// 2. Second run within 30 minutes: reuses cached JSON and fresh MP3 with zero new work.
+	now = now.Add(10 * time.Minute)
+	second, err := Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if asr.calls != 1 || sum.fullCalls != 1 || sum.keepCalls != 1 || sum.abbrevCalls != 1 || med.cutCalls != 1 {
+		t.Fatalf("warm run repeated work: asr=%d full=%d keep=%d abbrev=%d cut=%d",
+			asr.calls, sum.fullCalls, sum.keepCalls, sum.abbrevCalls, med.cutCalls)
+	}
+	if !second.CacheHits.FullSummary || !second.CacheHits.KeepRanges || !second.CacheHits.AbbreviatedSummary || !second.CacheHits.Audio {
+		t.Fatalf("expected all digest cache hits: %+v", second.CacheHits)
+	}
+
+	// 3. After 31 minutes: MP3 expired, JSON still cached -> rebuild ONLY MP3.
+	now = now.Add(21 * time.Minute)
+	third, err := Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("third Run: %v", err)
+	}
+	if asr.calls != 1 || sum.fullCalls != 1 || sum.keepCalls != 1 || sum.abbrevCalls != 1 {
+		t.Fatalf("expired MP3 should not transcribe or summarize again: asr=%d full=%d keep=%d abbrev=%d",
+			asr.calls, sum.fullCalls, sum.keepCalls, sum.abbrevCalls)
+	}
+	if med.cutCalls != 2 {
+		t.Fatalf("expected MP3 rebuild, cutCalls=%d", med.cutCalls)
+	}
+	if third.CacheHits.Audio {
+		t.Fatal("expected audio cache miss after 30m expiry")
+	}
+	if !third.CacheHits.FullSummary || !third.CacheHits.KeepRanges || !third.CacheHits.AbbreviatedSummary {
+		t.Fatalf("expected JSON cache hits on MP3 rebuild: %+v", third.CacheHits)
+	}
+}
+
+func TestSilenceSnapFallbackDoesNotFail(t *testing.T) {
+	audioStore := NewAudioStore(t.TempDir(), 30*time.Minute)
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	med := &fakeMedia{
+		origDuration: 10.0,
+		cutDuration:  2.0,
+		silenceErr:   errors.New("silencedetect unavailable"),
+	}
+	sum := &fakeSummarizer{
+		model:      "local-llm",
+		fullText:   "Full.",
+		abbrevText: "Short.",
+		selections: []summarizer.KeepSelection{
+			{First: 2, Last: 2, HasIndices: true, Reason: "Main claim."},
+		},
+	}
+	asr := &fakeASR{
+		data: &TranscriptData{
+			Text:            "Welcome back. Buy widgets today. Battery costs fell again.",
+			DurationSeconds: 10.0,
+			Words:           sampleWords(),
+		},
+	}
+
+	res, err := Run(context.Background(), Request{
+		Path:          srcPath,
+		ContentHash:   "hash-fallback",
+		TranscriptKey: "tkey-fallback",
+		Model:         "cohere-nano",
+		Audio:         audioStore,
+		ASR:           asr,
+		Summarizer:    sum,
+		Media:         med,
+	})
+	if err != nil {
+		t.Fatalf("expected fallback without error, got: %v", err)
+	}
+	if len(res.KeepRanges) != 1 || res.KeepRanges[0].Start != 5.0 || res.KeepRanges[0].End != 7.0 {
+		t.Fatalf("expected word-time fallback [5.0, 7.0], got %#v", res.KeepRanges)
+	}
+}
+
+func TestAudioStoreCleanupAfter30Minutes(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewAudioStore(dir, 30*time.Minute)
+	store.Now = func() time.Time { return now }
+
+	oldPath := store.Path("old-key")
+	freshPath := store.Path("fresh-key")
+	if err := os.WriteFile(oldPath, []byte("old-mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(freshPath, []byte("fresh-mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-31 * time.Minute)
+	freshTime := now.Add(-10 * time.Minute)
+	if err := os.Chtimes(oldPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(freshPath, freshTime, freshTime); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := store.CleanupExpired()
+	if err != nil {
+		t.Fatalf("CleanupExpired: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed=%d want 1", removed)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("expected old MP3 deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("expected fresh MP3 kept, stat err=%v", err)
+	}
+}

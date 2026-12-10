@@ -10,6 +10,8 @@ services:
     restart: unless-stopped
     ports:
       - "8084:8084"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       COHERE_BASE_URL: http://asr:8000
       COHERE_MODEL: ${COHERE_MODEL:-cohere-nano}
@@ -18,8 +20,13 @@ services:
       MCP_CACHE_DB: /data/cache.db
       MCP_CACHE: ${MCP_CACHE:-1}
       MCP_CACHE_TTL_DAYS: ${MCP_CACHE_TTL_DAYS:-30}
+      MCP_SUMMARIZER_BASE_URL: ${MCP_SUMMARIZER_BASE_URL:-http://host.docker.internal:8000}
+      MCP_SUMMARIZER_MODEL: ${MCP_SUMMARIZER_MODEL:-}
+      MCP_DIGEST_AUDIO_DIR: ${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}
+      MCP_DIGEST_AUDIO_TTL_MINUTES: ${MCP_DIGEST_AUDIO_TTL_MINUTES:-30}
     volumes:
       - mcp-cache:/data
+      - ${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}:${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}
     depends_on:
       asr:
         condition: service_healthy

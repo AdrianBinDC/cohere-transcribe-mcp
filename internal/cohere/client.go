@@ -105,8 +105,25 @@ func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*Transc
 	return &out, resp.StatusCode, nil
 }
 
+// VerboseResult is the verbose_json upstream response with word timestamps.
+type VerboseResult struct {
+	Text     string          `json:"text"`
+	Language string          `json:"language"`
+	Duration float64         `json:"duration"`
+	Words    []captions.Word `json:"words"`
+}
+
 // TranscribeWords uploads audio and returns word timestamps.
 func (c *Client) TranscribeWords(ctx context.Context, req TranscribeRequest) ([]captions.Word, error) {
+	res, err := c.TranscribeVerbose(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Words, nil
+}
+
+// TranscribeVerbose uploads audio with verbose_json and word timestamps.
+func (c *Client) TranscribeVerbose(ctx context.Context, req TranscribeRequest) (*VerboseResult, error) {
 	if c.BaseURL == "" {
 		return nil, fmt.Errorf("transcribe: empty BaseURL")
 	}
@@ -162,13 +179,11 @@ func (c *Client) TranscribeWords(ctx context.Context, req TranscribeRequest) ([]
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("transcribe: upstream %d from %s (body=%s)", resp.StatusCode, c.BaseURL, truncate(string(raw), 200))
 	}
-	var out struct {
-		Words []captions.Word `json:"words"`
-	}
+	var out VerboseResult
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("transcribe: decode words: %w", err)
 	}
-	return out.Words, nil
+	return &out, nil
 }
 
 func truncate(s string, n int) string {

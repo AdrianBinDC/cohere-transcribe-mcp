@@ -1,0 +1,229 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// DefaultMergeGapS merges adjacent keep spans separated by less than this gap.
+	DefaultMergeGapS = 0.35
+
+	silenceSnapBeforeS = 0.70
+	silenceSnapAfterS  = 0.70
+	silenceSnapOverlap = 0.05
+)
+
+var (
+	reSilenceStart = regexp.MustCompile(`silence_start:\s*([0-9]+(?:\.[0-9]+)?)`)
+	reSilenceEnd   = regexp.MustCompile(`silence_end:\s*([0-9]+(?:\.[0-9]+)?)`)
+)
+
+// Span is a [Start, End] interval in seconds on an audio timeline.
+type Span struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+// DetectSilence runs ffmpeg silencedetect and returns detected quiet windows.
+func DetectSilence(ctx context.Context, path string) ([]Span, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner",
+		"-i", path,
+		"-af", "silencedetect=noise=-35dB:d=0.25",
+		"-f", "null",
+		"-",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("silence: ffmpeg: %w (%s)", err, truncate(stderr.String(), 200))
+	}
+	return ParseSilence(stderr.String()), nil
+}
+
+// ParseSilence extracts silence_start/silence_end pairs from ffmpeg stderr.
+func ParseSilence(stderr string) []Span {
+	var windows []Span
+	var start float64
+	haveStart := false
+	for _, line := range strings.Split(stderr, "\n") {
+		if m := reSilenceStart.FindStringSubmatch(line); len(m) == 2 {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				start = v
+				haveStart = true
+			}
+		}
+		if m := reSilenceEnd.FindStringSubmatch(line); len(m) == 2 && haveStart {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil && v >= start {
+				windows = append(windows, Span{Start: start, End: v})
+			}
+			haveStart = false
+		}
+	}
+	return windows
+}
+
+// SnapSpan snaps [start, end] edges to nearby silence windows when available.
+// If no silence is near an edge, that edge stays on the word-time boundary.
+func SnapSpan(start, end float64, silence []Span, duration float64) Span {
+	if start < 0 {
+		start = 0
+	}
+	if duration > 0 && end > duration {
+		end = duration
+	}
+	sa := start
+	sb := end
+
+	for _, w := range silence {
+		if w.End >= start-silenceSnapBeforeS && w.End <= start+silenceSnapOverlap {
+			sa = w.End
+		}
+	}
+	for _, w := range silence {
+		if w.Start >= end-silenceSnapOverlap && w.Start <= end+silenceSnapAfterS {
+			sb = w.Start
+			break
+		}
+	}
+
+	if sa < 0 {
+		sa = 0
+	}
+	if duration > 0 && sb > duration {
+		sb = duration
+	}
+	if sb <= sa {
+		sa, sb = start, end
+	}
+	return Span{Start: roundMillis(sa), End: roundMillis(sb)}
+}
+
+// MergeSpans sorts spans and merges overlapping or nearby spans within gapS.
+func MergeSpans(spans []Span, gapS float64) []Span {
+	valid := make([]Span, 0, len(spans))
+	for _, s := range spans {
+		if s.End > s.Start {
+			valid = append(valid, s)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Start == valid[j].Start {
+			return valid[i].End < valid[j].End
+		}
+		return valid[i].Start < valid[j].Start
+	})
+	merged := []Span{valid[0]}
+	for _, s := range valid[1:] {
+		last := &merged[len(merged)-1]
+		if s.Start <= last.End+gapS {
+			if s.End > last.End {
+				last.End = s.End
+			}
+		} else {
+			merged = append(merged, s)
+		}
+	}
+	return merged
+}
+
+// CutAndJoinMP3 extracts keeps from srcPath and joins them into one speech MP3 at destPath.
+func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath string) error {
+	if len(keeps) == 0 {
+		return fmt.Errorf("cut: no keep spans")
+	}
+	destDir := filepath.Dir(destPath)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("cut: mkdir: %w", err)
+	}
+	work, err := os.MkdirTemp("", "ctm-cut-*")
+	if err != nil {
+		return fmt.Errorf("cut: tempdir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+
+	var concat strings.Builder
+	for i, sp := range keeps {
+		if sp.End <= sp.Start {
+			continue
+		}
+		part := filepath.Join(work, fmt.Sprintf("keep-%03d.wav", i))
+		cmd := exec.CommandContext(ctx, "ffmpeg",
+			"-hide_banner", "-y",
+			"-i", srcPath,
+			"-ss", fmt.Sprintf("%.3f", sp.Start),
+			"-to", fmt.Sprintf("%.3f", sp.End),
+			"-vn",
+			"-ac", "1",
+			"-ar", "44100",
+			part,
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("cut: segment %d: %w (%s)", i, err, truncate(stderr.String(), 200))
+		}
+		fmt.Fprintf(&concat, "file '%s'\n", escapeConcatPath(part))
+	}
+	if concat.Len() == 0 {
+		return fmt.Errorf("cut: no valid keep spans")
+	}
+	listing := filepath.Join(work, "concat.txt")
+	if err := os.WriteFile(listing, []byte(concat.String()), 0o600); err != nil {
+		return fmt.Errorf("cut: concat list: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(destDir, ".digest-*.tmp.mp3")
+	if err != nil {
+		return fmt.Errorf("cut: temp output: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-y",
+		"-f", "concat",
+		"-safe", "0",
+		"-i", listing,
+		"-c:a", "libmp3lame",
+		"-b:a", "96k",
+		tmpPath,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("cut: join mp3: %w (%s)", err, truncate(stderr.String(), 200))
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("cut: rename: %w", err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func escapeConcatPath(p string) string {
+	return strings.ReplaceAll(p, "'", "'\\''")
+}
+
+func roundMillis(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}

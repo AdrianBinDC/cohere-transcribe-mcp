@@ -1,0 +1,533 @@
+package digest
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
+)
+
+// KeepRange is one kept segment on the original audio timeline in seconds.
+type KeepRange struct {
+	Start  float64 `json:"start"`
+	End    float64 `json:"end"`
+	Reason string  `json:"reason,omitempty"`
+}
+
+// Record holds the 30-day cacheable JSON parts of a digest.
+// Raw audio bytes are never stored here.
+type Record struct {
+	FullSummary        string      `json:"full_summary"`
+	AbbreviatedSummary string      `json:"abbreviated_summary"`
+	KeepRanges         []KeepRange `json:"keep_ranges"`
+}
+
+// Complete reports whether all JSON artifacts are populated.
+func (r Record) Complete() bool {
+	return strings.TrimSpace(r.FullSummary) != "" &&
+		strings.TrimSpace(r.AbbreviatedSummary) != "" &&
+		len(r.KeepRanges) > 0
+}
+
+// Store is the persistence port for digest JSON records (30-day TTL).
+type Store interface {
+	GetDigest(ctx context.Context, key string) (Record, bool, error)
+	PutDigest(ctx context.Context, key string, rec Record) error
+}
+
+// TranscriptCache reads and writes cached plain transcripts.
+type TranscriptCache interface {
+	GetTranscript(ctx context.Context, key string) (text string, durationS float64, ok bool, err error)
+	PutTranscript(ctx context.Context, key, text string, durationS float64, language string) error
+}
+
+// TranscriptData is the combined output of a verbose ASR call.
+type TranscriptData struct {
+	Text            string
+	DurationSeconds float64
+	Language        string
+	Words           []captions.Word
+}
+
+// ASRSource fetches verbose transcript text and word timestamps.
+type ASRSource interface {
+	TranscribeVerbose(ctx context.Context, path, model, language, transcriptMode string) (*TranscriptData, error)
+}
+
+// Summarizer is the LLM port used by digest.
+type Summarizer interface {
+	ResolveModel(ctx context.Context, override string) (string, error)
+	FullSummary(ctx context.Context, model, transcript string) (string, error)
+	ChooseKeepRanges(ctx context.Context, model, fullSummary string, sentences []summarizer.Sentence) ([]summarizer.KeepSelection, error)
+	AbbreviatedSummary(ctx context.Context, model, keptText string) (string, error)
+}
+
+// MediaOps abstracts ffprobe/ffmpeg operations for unit testing.
+type MediaOps interface {
+	Probe(ctx context.Context, path string) (*media.Probe, error)
+	DetectSilence(ctx context.Context, path string) ([]media.Span, error)
+	CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error
+}
+
+type defaultMediaOps struct{}
+
+func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
+	return media.ProbeFile(ctx, path)
+}
+
+func (defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.Span, error) {
+	return media.DetectSilence(ctx, path)
+}
+
+func (defaultMediaOps) CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error {
+	return media.CutAndJoinMP3(ctx, srcPath, keeps, destPath)
+}
+
+// CacheHits reports which cached artifacts were reused on this request.
+type CacheHits struct {
+	Transcript         bool `json:"transcript"`
+	Words              bool `json:"words"`
+	FullSummary        bool `json:"full_summary"`
+	KeepRanges         bool `json:"keep_ranges"`
+	AbbreviatedSummary bool `json:"abbreviated_summary"`
+	Audio              bool `json:"audio"`
+}
+
+// Result is returned by the digest MCP tool.
+type Result struct {
+	FullSummary                string      `json:"full_summary"`
+	AbbreviatedSummary         string      `json:"abbreviated_summary"`
+	AudioPath                  string      `json:"audio_path"`
+	AudioExpiresAt             string      `json:"audio_expires_at"`
+	OriginalDurationSeconds    float64     `json:"original_duration_seconds"`
+	AbbreviatedDurationSeconds float64     `json:"abbreviated_duration_seconds"`
+	RemovedDurationSeconds     float64     `json:"removed_duration_seconds"`
+	KeepRanges                 []KeepRange `json:"keep_ranges"`
+	Model                      string      `json:"model"`
+	SummarizerModel            string      `json:"summarizer_model"`
+	CacheHits                  CacheHits   `json:"cache_hits"`
+}
+
+// Request bundles inputs and dependencies for one digest execution.
+type Request struct {
+	Path            string
+	ContentHash     string
+	TranscriptKey   string
+	Model           string
+	Language        string
+	TranscriptMode  string
+	SummarizerModel string
+
+	Transcripts TranscriptCache
+	Words       captions.WordCache
+	Digests     Store
+	Audio       *AudioStore
+	ASR         ASRSource
+	Summarizer  Summarizer
+	Media       MediaOps
+}
+
+// CacheKey builds the digest cache key from audio content hash and settings that change the result.
+func CacheKey(contentHash, model, language, transcriptMode, summarizerModel string) string {
+	parts := []string{
+		strings.TrimSpace(contentHash),
+		strings.TrimSpace(model),
+		strings.TrimSpace(language),
+		strings.TrimSpace(transcriptMode),
+		strings.TrimSpace(summarizerModel),
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// Run executes the digest pipeline with full cache reuse and 30-minute MP3 rebuilds.
+func Run(ctx context.Context, req Request) (*Result, error) {
+	if req.Summarizer == nil {
+		return nil, fmt.Errorf("digest: missing summarizer")
+	}
+	if req.ASR == nil {
+		return nil, fmt.Errorf("digest: missing ASR source")
+	}
+	if req.Audio == nil {
+		return nil, fmt.Errorf("digest: missing audio store")
+	}
+	ops := req.Media
+	if ops == nil {
+		ops = defaultMediaOps{}
+	}
+
+	// Best-effort sweep of expired short-lived MP3s.
+	_, _ = req.Audio.CleanupExpired()
+
+	sumModel, err := req.Summarizer.ResolveModel(ctx, req.SummarizerModel)
+	if err != nil {
+		return nil, err
+	}
+	digestKey := CacheKey(req.ContentHash, req.Model, req.Language, req.TranscriptMode, sumModel)
+
+	var rec Record
+	var hits CacheHits
+	if req.Digests != nil && req.ContentHash != "" {
+		if cached, ok, gerr := req.Digests.GetDigest(ctx, digestKey); gerr == nil && ok {
+			rec = cached
+			hits.FullSummary = strings.TrimSpace(rec.FullSummary) != ""
+			hits.KeepRanges = len(rec.KeepRanges) > 0
+			hits.AbbreviatedSummary = strings.TrimSpace(rec.AbbreviatedSummary) != ""
+		}
+	}
+
+	var transcriptText string
+	var origDur float64
+	var words []captions.Word
+
+	// Reuse cached transcript metadata if present.
+	if req.Transcripts != nil && req.TranscriptKey != "" {
+		if text, dur, ok, gerr := req.Transcripts.GetTranscript(ctx, req.TranscriptKey); gerr == nil && ok {
+			transcriptText = text
+			origDur = dur
+			hits.Transcript = true
+		}
+	}
+
+	// Only load or fetch word timestamps and transcript text when some JSON artifact is missing.
+	if !rec.Complete() {
+		if req.Words != nil && req.TranscriptKey != "" {
+			if cachedWords, ok, gerr := req.Words.GetWords(ctx, req.TranscriptKey); gerr == nil && ok && len(cachedWords) > 0 {
+				words = cachedWords
+				hits.Words = true
+			}
+		}
+
+		needWords := len(words) == 0 && (!hits.KeepRanges || !hits.AbbreviatedSummary)
+		needTranscript := strings.TrimSpace(transcriptText) == "" && !hits.FullSummary
+
+		if needWords || (needTranscript && len(words) == 0) {
+			verbose, err := req.ASR.TranscribeVerbose(ctx, req.Path, req.Model, req.Language, req.TranscriptMode)
+			if err != nil {
+				return nil, err
+			}
+			words = verbose.Words
+			if len(words) == 0 {
+				return nil, fmt.Errorf("digest: ASR returned no word timestamps")
+			}
+			if req.Words != nil && req.TranscriptKey != "" {
+				_ = req.Words.PutWords(ctx, req.TranscriptKey, words)
+			}
+			if origDur <= 0 && verbose.DurationSeconds > 0 {
+				origDur = verbose.DurationSeconds
+			}
+			if strings.TrimSpace(transcriptText) == "" {
+				transcriptText = strings.TrimSpace(verbose.Text)
+				if transcriptText == "" {
+					transcriptText = JoinWords(words)
+				}
+				if req.Transcripts != nil && req.TranscriptKey != "" && transcriptText != "" {
+					_ = req.Transcripts.PutTranscript(ctx, req.TranscriptKey, transcriptText, origDur, verbose.Language)
+				}
+			}
+		} else if needTranscript && len(words) > 0 {
+			transcriptText = JoinWords(words)
+			if origDur <= 0 {
+				if p, perr := ops.Probe(ctx, req.Path); perr == nil && p != nil {
+					origDur = p.DurationS
+				}
+			}
+			if req.Transcripts != nil && req.TranscriptKey != "" && transcriptText != "" {
+				_ = req.Transcripts.PutTranscript(ctx, req.TranscriptKey, transcriptText, origDur, req.Language)
+			}
+		}
+	}
+
+	if origDur <= 0 {
+		if p, perr := ops.Probe(ctx, req.Path); perr == nil && p != nil && p.DurationS > 0 {
+			origDur = p.DurationS
+		} else if len(words) > 0 {
+			origDur = words[len(words)-1].End
+		}
+	}
+
+	saveRecord := func() {
+		if req.Digests != nil && req.ContentHash != "" {
+			_ = req.Digests.PutDigest(ctx, digestKey, rec)
+		}
+	}
+
+	// Step 5: Full summary of original transcript (unless cached).
+	if !hits.FullSummary {
+		if strings.TrimSpace(transcriptText) == "" {
+			return nil, fmt.Errorf("digest: empty transcript")
+		}
+		summary, err := req.Summarizer.FullSummary(ctx, sumModel, transcriptText)
+		if err != nil {
+			return nil, err
+		}
+		rec.FullSummary = strings.TrimSpace(summary)
+		saveRecord()
+	}
+
+	// Step 6 & 7: Timed keep ranges + silence snapping (unless cached).
+	if !hits.KeepRanges {
+		sents := BuildSentences(words)
+		if len(sents) == 0 {
+			return nil, fmt.Errorf("digest: no sentences available from word timestamps")
+		}
+		selections, err := req.Summarizer.ChooseKeepRanges(ctx, sumModel, rec.FullSummary, sents)
+		if err != nil {
+			return nil, err
+		}
+		// Silence detection is best-effort; fallback to word-time edges when unavailable.
+		silence, _ := ops.DetectSilence(ctx, req.Path)
+		keeps := ResolveKeepRanges(selections, sents, silence, origDur)
+		if len(keeps) == 0 {
+			return nil, fmt.Errorf("digest: no valid keep ranges selected")
+		}
+		rec.KeepRanges = keeps
+		saveRecord()
+	}
+
+	// Step 8: Short-lived MP3 lookup or cut-and-join rebuild.
+	audioPath, expiresAt, audioHit := req.Audio.Lookup(digestKey)
+	if audioHit {
+		hits.Audio = true
+	} else {
+		dest := req.Audio.Path(digestKey)
+		if err := ops.CutAndJoinMP3(ctx, req.Path, ToMediaSpans(rec.KeepRanges), dest); err != nil {
+			return nil, err
+		}
+		audioPath = dest
+		expiresAt = req.Audio.ExpiresAt(dest)
+	}
+
+	// Step 9: Abbreviated summary of kept text (unless cached).
+	if !hits.AbbreviatedSummary {
+		kept := KeptText(words, rec.KeepRanges)
+		if strings.TrimSpace(kept) == "" {
+			kept = transcriptText
+		}
+		shortSummary, err := req.Summarizer.AbbreviatedSummary(ctx, sumModel, kept)
+		if err != nil {
+			return nil, err
+		}
+		rec.AbbreviatedSummary = strings.TrimSpace(shortSummary)
+		saveRecord()
+	}
+
+	abbrevDur := sumKeepDuration(rec.KeepRanges)
+	if p, perr := ops.Probe(ctx, audioPath); perr == nil && p != nil && p.DurationS > 0 {
+		abbrevDur = p.DurationS
+	}
+	removedDur := origDur - abbrevDur
+	if removedDur < 0 {
+		removedDur = 0
+	}
+
+	return &Result{
+		FullSummary:                rec.FullSummary,
+		AbbreviatedSummary:         rec.AbbreviatedSummary,
+		AudioPath:                  audioPath,
+		AudioExpiresAt:             expiresAt.UTC().Format(time.RFC3339),
+		OriginalDurationSeconds:    round2(origDur),
+		AbbreviatedDurationSeconds: round2(abbrevDur),
+		RemovedDurationSeconds:     round2(removedDur),
+		KeepRanges:                 rec.KeepRanges,
+		Model:                      req.Model,
+		SummarizerModel:            sumModel,
+		CacheHits:                  hits,
+	}, nil
+}
+
+// BuildSentences groups timed words into numbered sentences.
+func BuildSentences(words []captions.Word) []summarizer.Sentence {
+	var out []summarizer.Sentence
+	var buf []captions.Word
+	flush := func() {
+		if len(buf) == 0 {
+			return
+		}
+		out = append(out, summarizer.Sentence{
+			Index: len(out),
+			Start: buf[0].Start,
+			End:   buf[len(buf)-1].End,
+			Text:  JoinWords(buf),
+		})
+		buf = nil
+	}
+	for _, w := range words {
+		tok := strings.TrimSpace(w.Word)
+		if tok == "" {
+			continue
+		}
+		w.Word = tok
+		buf = append(buf, w)
+		if isSentenceEnd(tok) {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+// ResolveKeepRanges maps raw LLM selections to snapped, merged KeepRanges.
+func ResolveKeepRanges(selections []summarizer.KeepSelection, sents []summarizer.Sentence, silence []media.Span, duration float64) []KeepRange {
+	if len(selections) == 0 || len(sents) == 0 {
+		return nil
+	}
+	resolved := make([]KeepRange, 0, len(selections))
+	for _, sel := range selections {
+		var first, last int
+		if sel.HasIndices {
+			first = sel.First
+			last = sel.Last
+		} else {
+			first = nearestSentence(sents, sel.Start, true)
+			last = nearestSentence(sents, sel.End, false)
+		}
+		first = clampInt(first, 0, len(sents)-1)
+		last = clampInt(last, 0, len(sents)-1)
+		if last < first {
+			first, last = last, first
+		}
+		snapped := media.SnapSpan(sents[first].Start, sents[last].End, silence, duration)
+		if snapped.End <= snapped.Start {
+			continue
+		}
+		resolved = append(resolved, KeepRange{
+			Start:  snapped.Start,
+			End:    snapped.End,
+			Reason: strings.TrimSpace(sel.Reason),
+		})
+	}
+	return MergeKeepRanges(resolved, media.DefaultMergeGapS)
+}
+
+// MergeKeepRanges sorts and merges overlapping or nearby keep ranges.
+func MergeKeepRanges(ranges []KeepRange, gapS float64) []KeepRange {
+	valid := make([]KeepRange, 0, len(ranges))
+	for _, r := range ranges {
+		if r.End > r.Start {
+			valid = append(valid, r)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Start == valid[j].Start {
+			return valid[i].End < valid[j].End
+		}
+		return valid[i].Start < valid[j].Start
+	})
+	merged := []KeepRange{valid[0]}
+	for _, r := range valid[1:] {
+		last := &merged[len(merged)-1]
+		if r.Start <= last.End+gapS {
+			if r.End > last.End {
+				last.End = r.End
+			}
+			if r.Reason != "" && !strings.Contains(last.Reason, r.Reason) {
+				if last.Reason == "" {
+					last.Reason = r.Reason
+				} else {
+					last.Reason = last.Reason + " " + r.Reason
+				}
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+// ToMediaSpans converts KeepRanges into media.Spans for ffmpeg cutting.
+func ToMediaSpans(ranges []KeepRange) []media.Span {
+	spans := make([]media.Span, 0, len(ranges))
+	for _, r := range ranges {
+		if r.End > r.Start {
+			spans = append(spans, media.Span{Start: r.Start, End: r.End})
+		}
+	}
+	return spans
+}
+
+// KeptText returns the space-joined words whose midpoints fall inside keeps.
+func KeptText(words []captions.Word, keeps []KeepRange) string {
+	var bits []string
+	for _, w := range words {
+		tok := strings.TrimSpace(w.Word)
+		if tok == "" {
+			continue
+		}
+		mid := (w.Start + w.End) / 2
+		for _, k := range keeps {
+			if mid >= k.Start && mid <= k.End {
+				bits = append(bits, tok)
+				break
+			}
+		}
+	}
+	return strings.Join(bits, " ")
+}
+
+// JoinWords joins timed words with single spaces.
+func JoinWords(words []captions.Word) string {
+	parts := make([]string, 0, len(words))
+	for _, w := range words {
+		if tok := strings.TrimSpace(w.Word); tok != "" {
+			parts = append(parts, tok)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func nearestSentence(sents []summarizer.Sentence, t float64, useStart bool) int {
+	best := 0
+	bestD := math.MaxFloat64
+	for i, s := range sents {
+		ref := s.End
+		if useStart {
+			ref = s.Start
+		}
+		if d := math.Abs(ref - t); d < bestD {
+			best = i
+			bestD = d
+		}
+	}
+	return best
+}
+
+func isSentenceEnd(token string) bool {
+	trimmed := strings.TrimRight(token, `"'”’)]`)
+	return strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?")
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func sumKeepDuration(keeps []KeepRange) float64 {
+	var total float64
+	for _, k := range keeps {
+		if k.End > k.Start {
+			total += k.End - k.Start
+		}
+	}
+	return total
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}

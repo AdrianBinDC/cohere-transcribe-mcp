@@ -1,15 +1,31 @@
-# cohere-transcribe-mcp
+# 🎙️ cohere-transcribe-mcp
 
-HTTP [MCP](https://modelcontextprotocol.io/) server that turns audio (local path or URL) into text via [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or [Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), served by vLLM.
+Turn any local audio file or podcast URL into **clean transcripts**, **synced SRT/WebVTT captions**, or **condensed, ad-free audio digests with summaries** — all through one lightweight HTTP [MCP](https://modelcontextprotocol.io/) server powered by local [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) on vLLM.
 
-This repo is the **client + Compose stack**. Model weights stay in a Hugging Face cache volume — they are not baked into the MCP image.
+This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay in your Hugging Face cache volume — never baked into the MCP container image.
 
-```text
-Hermes  --HTTP-->  mcp(:8084/mcp)  --multipart-->  asr(:8011 / vLLM)
-rss-reader supplies audio_url; Hermes summarizes the transcript.
+---
+
+## ✨ Why use it
+
+- 🧰 **Three purpose-built MCP tools** — `transcribe`, `captions`, and `digest`. Each does one job well, and you only pay GPU/LLM time for what you actually ask for.
+- ✂️ **Tight, ad-free listening digests** — `digest` summarizes an episode, picks the high-signal timed segments (dropping ads, sponsor reads, long previews, and filler), snaps cuts to nearby silence with `ffmpeg`, stitches a compact MP3, and writes an abbreviated summary of what survived.
+- ⚡ **Zero wasted GPU or LLM work** — transcripts, word timestamps, summaries, and keep ranges are keyed by audio content hash and cached in SQLite for **30 days** across tools. Abbreviated MP3s live on disk for **30 minutes** and rebuild audio-only from cached keep ranges if expired.
+- 🎧 **Built for real-world podcasts** — follows CDN redirects automatically, splits multi-hour audio over ~65 minutes on the client side, and transcribes chunks in parallel (`MCP_MAX_IN_FLIGHT`).
+- 🪶 **Low-footprint by default** — boots with **Cohere Transcribe 2.0 Nano (450M)** for shared-GPU co-tenancy, or switches to **Transcribe 2.0 (2B)** with `./scripts/ctm up full`.
+
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(Hermes / Agent)"] -->|"HTTP POST /mcp"| MCP["cohere-transcribe-mcp<br/>:8084 + ffmpeg"]
+    MCP -->|"multipart audio"| ASR["Cohere Transcribe vLLM<br/>:8011 /v1/audio/transcriptions"]
+    MCP -.->|"digest only · thinking off"| LLM["Local Summarizer LLM<br/>:8000 /v1/chat/completions"]
+    MCP <-->|"30-day JSON cache"| DB[("SQLite WAL<br/>transcripts · words · digests")]
+    MCP -->|"30-min TTL"| MP3["Abbreviated MP3s<br/>MCP_DIGEST_AUDIO_DIR"]
 ```
 
-## Quick start
+---
+
+## 🚀 Quick start
 
 ```bash
 ./scripts/ctm up          # Nano (450M) — default
@@ -20,39 +36,117 @@ curl -fsS http://127.0.0.1:8084/healthz
 
 Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
-### Tools
+---
 
-`transcribe(source, model?, language?, transcript_mode?)`
+## 🛠️ Tools
 
-- `source`: local path (optional `MCP_AUDIO_ROOT` jail) or URL (redirects followed, e.g. podcast CDNs)
-- Returns JSON: `text`, `duration_seconds`, `model`, optional `language` / `chunks` / `cache_hit`
-- Persists transcripts in SQLite (on by default, 30-day TTL) so repeat `transcribe` of the same audio skips the GPU
-- Does **not** summarize, fetch RSS, or queue jobs
-- Does **not** request timestamps or return captions
+| Tool | Best for | Uses ASR | Uses local LLM | Output |
+|---|---|---|---|---|
+| 📝 `transcribe` | Fast raw transcript text | Yes (cached 30d) | Never | Transcript text + duration |
+| 💬 `captions` | Subtitles / time-synced text | Word timestamps (cached 30d) | Never | `srt` + `vtt` + cue count |
+| ✂️ `digest` | Summaries + shortened ad-free MP3 | Reuses transcript & word caches | Only when missing from cache | Full summary, short summary, 30m MP3 path |
 
-`captions(source, model?, language?, transcript_mode?)`
+### 1. 📝 `transcribe(source, model?, language?, transcript_mode?)`
 
-- Builds SRT and WebVTT from word timestamps
-- Returns JSON: `srt`, `vtt`, `cue_count`, optional `cache_hit`
-- Caches word timestamps for the same 30-day TTL, keyed by audio content and transcription settings
-- A second captions call for the same audio reuses those timestamps and skips a new timestamp request
-- Runs only when captions are requested
+Fast speech-to-text from a local file (optional `MCP_AUDIO_ROOT` jail) or URL (follows redirects).
 
-## Ops
+- **Returns:** `text`, `duration_seconds`, `model`, plus optional `language`, `chunks`, and `cache_hit`.
+- **Lean by contract:** never requests word timestamps, never generates captions, and never calls the summarizer.
+- **Cached 30 days:** repeating `transcribe` on identical audio bytes skips the GPU completely.
+
+### 2. 💬 `captions(source, model?, language?, transcript_mode?)`
+
+Generates ready-to-use **SRT** (`HH:MM:SS,mmm`) and **WebVTT** (`WEBVTT`, `HH:MM:SS.mmm`) captions from word-level timestamps.
+
+- **Returns:** `srt`, `vtt`, `cue_count`, and optional `cache_hit`.
+- **Smart grouping & offsets:** breaks cues cleanly at sentence boundaries, duration, or line length, and keeps split long-audio chunks aligned to the original timeline.
+- **Cached 30 days:** word timestamps are shared with `digest`; repeat calls rebuild captions locally with zero GPU work.
+
+### 3. ✂️ `digest(source, model?, language?, transcript_mode?, summarizer_model?)`
+
+Turns a long recording (for example, *Example Podcast — Episode 42*) into a full summary, a tight ad-free listening cut, and an abbreviated summary of the kept material.
+
+1. Reuses cached transcript and word timestamps when present (or fetches them in one `verbose_json` pass).
+2. Asks your local OpenAI-compatible chat-completions server (`MCP_SUMMARIZER_BASE_URL`, thinking disabled) for a **full summary** of the original transcript.
+3. Selects high-signal timed keep ranges — keeping main claims and key details while dropping ads, sponsor reads, previews, and filler.
+4. Snaps cut boundaries to nearby silence with `ffmpeg` (falling back gracefully to word edges if no silence is nearby) and joins the kept segments into a single speech MP3.
+5. Writes an **abbreviated summary** covering only the kept material.
+
+Example response:
+
+```json
+{
+  "full_summary": "Overview of Example Podcast Episode 42 and each main topic...",
+  "abbreviated_summary": "Concise overview and bullets for the kept claims...",
+  "audio_path": "/tmp/cohere-transcribe-mcp-digest/<hash>.mp3",
+  "audio_expires_at": "2026-12-10T16:30:00Z",
+  "original_duration_seconds": 2418.5,
+  "abbreviated_duration_seconds": 612.4,
+  "removed_duration_seconds": 1806.1,
+  "keep_ranges": [
+    { "start": 12.4, "end": 184.2, "reason": "Main claim and supporting data." }
+  ],
+  "model": "cohere-nano",
+  "summarizer_model": "local-model",
+  "cache_hits": {
+    "transcript": true,
+    "words": true,
+    "full_summary": false,
+    "keep_ranges": false,
+    "abbreviated_summary": false,
+    "audio": false
+  }
+}
+```
+
+---
+
+## 🧠 Caching & no-repeat-work rules
+
+All cache entries are keyed by **audio content SHA-256 + effective settings** (model, language, transcript mode, and summarizer model for digests). Raw source audio is **never** stored in SQLite.
+
+```mermaid
+flowchart TD
+    Start["digest(source)"] --> Resolve["Resolve path or URL + SHA-256 hash"]
+    Resolve --> CheckJSON{"Digest JSON in SQLite?<br/>(30-day TTL)"}
+    CheckJSON -->|"Hit"| CheckMP3{"MP3 fresh on disk?<br/>(30-min TTL)"}
+    CheckMP3 -->|"Hit"| Return["Return summaries + audio_path<br/>(0 ASR · 0 LLM · 0 cut)"]
+    CheckMP3 -->|"Expired"| Rebuild["Cut & join MP3 from cached keep_ranges<br/>(0 ASR · 0 LLM)"] --> Return
+    CheckJSON -->|"Miss"| ASR["Reuse or fetch transcript + word timestamps"]
+    ASR --> Full["Full summary (local LLM)"]
+    Full --> Keep["Choose keep_ranges + snap to silence"]
+    Keep --> Cut["Cut & join short MP3 (30-min TTL)"]
+    Cut --> Short["Abbreviated summary of kept text"]
+    Short --> Save["Save JSON to SQLite (30-day TTL)"] --> Return
+```
+
+| Artifact | Storage | Lifetime | Repeat behavior |
+|---|---|---|---|
+| Transcript text | SQLite (`transcripts`) | 30 days | Reused by `transcribe` and `digest` |
+| Word timestamps | SQLite (`word_timestamps`) | 30 days | Reused by `captions` and `digest` |
+| Full summary, short summary, keep ranges | SQLite (`digests`) | 30 days | Reused by `digest`; no repeat LLM calls |
+| Abbreviated MP3 | `MCP_DIGEST_AUDIO_DIR` | 30 minutes | Auto-deleted after 30m; if expired while keep ranges are cached, **only the MP3 is rebuilt** |
+
+- **No hidden work:** summarization runs **only** when `digest` is called and its summary or keep ranges are missing from cache. Plain `transcribe` and `captions` never call the summarizer.
+- **Host-readable MP3 path:** Docker Compose bind-mounts `MCP_DIGEST_AUDIO_DIR` (default `/tmp/cohere-transcribe-mcp-digest`) at the same path inside and outside the container so callers can open `audio_path` directly.
+
+---
+
+## ⚙️ Operations
 
 | Command | Meaning |
 |---|---|
-| `./scripts/ctm up [nano\|full]` | Build/start stack |
-| `./scripts/ctm down` | Stop |
-| `./scripts/ctm logs` | Follow logs |
-| `./scripts/ctm status` | Health |
+| `./scripts/ctm up [nano\|full]` | Build and start `mcp` + `asr` (default: `nano`) |
+| `./scripts/ctm down` | Stop the stack |
+| `./scripts/ctm logs` | Follow container logs |
+| `./scripts/ctm status` | Container status, `/healthz`, and active MCP/ASR caps |
+| `./scripts/ctm pull` | Pull upstream images |
 
-JSON logs include `download_ms`, `upstream_ms`, `total_ms`, and `in_flight` so you can see CDN vs GPU bottlenecks.
+- 📊 **Structured observability:** JSON logs record `download_ms`, `probe_ms`, `upstream_ms`, `total_ms`, cache-hit flags, and `in_flight` concurrency so you can separate CDN latency from GPU time.
+- 🧩 **Long-audio chunking:** Files over ~65 minutes (`MCP_MAX_DURATION_S=3900`) or `MCP_MAX_FILE_SIZE_MB=700` are split client-side and uploaded in parallel. Keep MCP and vLLM duration, file-size, and **decode-bytes** caps matched — see [AGENTS.md](AGENTS.md).
 
-Long files over ~65 minutes are split client-side; chunks upload in parallel (`MCP_MAX_IN_FLIGHT`). Keep MCP and vLLM duration/size/**decode-bytes** caps matched — see [AGENTS.md](AGENTS.md).
+See [AGENTS.md](AGENTS.md) for all environment knobs, module layout, architecture constraints, and local verification commands.
 
-See [AGENTS.md](AGENTS.md) for env knobs, verification, and agent setup.
-
-## License
+## 📄 License
 
 MIT — see [LICENSE](LICENSE).
