@@ -33,6 +33,21 @@ type transcribeArgs struct {
 	TranscriptMode string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
 }
 
+type clipArgs struct {
+	Source          string   `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Query           string   `json:"query,omitempty" jsonschema:"topic or quote snippet to locate; omit when start_seconds and end_seconds are set"`
+	StartSeconds    *float64 `json:"start_seconds,omitempty" jsonschema:"explicit clip start in seconds"`
+	EndSeconds      *float64 `json:"end_seconds,omitempty" jsonschema:"explicit clip end in seconds"`
+	MaxDurationS    float64  `json:"max_duration_s,omitempty" jsonschema:"optional soft duration cap in seconds for query clips"`
+	PadBeforeS      float64  `json:"pad_before_s,omitempty" jsonschema:"optional seconds to keep before the resolved span"`
+	PadAfterS       float64  `json:"pad_after_s,omitempty" jsonschema:"optional seconds to keep after the resolved span"`
+	SnapToSilence   *bool    `json:"snap_to_silence,omitempty" jsonschema:"snap cut edges to nearby silence (default true)"`
+	Model           string   `json:"model,omitempty" jsonschema:"upstream ASR model id (default cohere-nano)"`
+	Language        string   `json:"language,omitempty" jsonschema:"optional ISO language code or auto"`
+	TranscriptMode  string   `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
+	SummarizerModel string   `json:"summarizer_model,omitempty" jsonschema:"optional local model id used for query clips"`
+}
+
 type digestArgs struct {
 	Source          string `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
 	Model           string `json:"model,omitempty" jsonschema:"upstream ASR model id (default cohere-nano)"`
@@ -78,6 +93,10 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 		Description: "Build SRT and WebVTT captions from word timestamps. Reuses cached timestamps when present. Does not change transcribe.",
 	}, s.handleCaptions)
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Name:        "clip",
+		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, and the chosen times.",
+	}, s.handleClip)
+	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name:        "digest",
 		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
 	}, s.handleDigest)
@@ -88,6 +107,37 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	s.mux.Handle("/mcp", handler)
 	s.mux.Handle("/mcp/", handler)
 	return s
+}
+
+func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, any, error) {
+	snap := true
+	if args.SnapToSilence != nil {
+		snap = *args.SnapToSilence
+	}
+	out, err := s.svc.Clip(ctx, transcribe.ClipRequest{
+		Source:          args.Source,
+		Model:           args.Model,
+		Language:        args.Language,
+		TranscriptMode:  args.TranscriptMode,
+		SummarizerModel: args.SummarizerModel,
+		Query:           args.Query,
+		StartSeconds:    args.StartSeconds,
+		EndSeconds:      args.EndSeconds,
+		MaxDurationS:    args.MaxDurationS,
+		PadBeforeS:      args.PadBeforeS,
+		PadAfterS:       args.PadAfterS,
+		SnapToSilence:   snap,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+			IsError: true,
+		}, nil, nil
+	}
+	payload, _ := json.MarshalIndent(out, "", "  ")
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
+	}, out, nil
 }
 
 func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, any, error) {

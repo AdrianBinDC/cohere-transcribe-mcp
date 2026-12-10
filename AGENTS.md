@@ -1,6 +1,6 @@
 # Agents
 
-`cohere-transcribe-mcp` is an HTTP MCP server (Go) that fronts an already-running Cohere Transcribe vLLM endpoint (`COHERE_BASE_URL`) and, for `digest` calls only, a local OpenAI-compatible chat-completions endpoint (`MCP_SUMMARIZER_BASE_URL`). It does **not** load or bundle model weights.
+`cohere-transcribe-mcp` is an HTTP MCP server (Go) that fronts an already-running Cohere Transcribe vLLM endpoint (`COHERE_BASE_URL`) and, for `digest` calls and `clip` queries, a local OpenAI-compatible chat-completions endpoint (`MCP_SUMMARIZER_BASE_URL`). It does **not** load or bundle model weights.
 
 Default ASR profile is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/ctm up full` for **Transcribe 2.0** (`cohere`).
 
@@ -23,12 +23,14 @@ Default ASR profile is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./sc
 | `transcribe` | Raw transcript text + duration | Standard `/v1/audio/transcriptions` | **Never** | Reads/writes `transcripts` (30d) |
 | `captions` | SRT and WebVTT text | `verbose_json` + word timestamps | **Never** | Reads/writes `word_timestamps` (30d) |
 | `digest` | Full summary, abbreviated summary, short-lived MP3 | Reuses `transcripts` & `word_timestamps`; `verbose_json` on miss | **Only when `digest` is called and missing from cache** (thinking off) | Reads/writes `digests` (30d) + MP3 file (30m) |
+| `clip` | One speech clip as a short-lived MP3 | Reuses `word_timestamps`; `verbose_json` on a query miss | **Only for `query` clips** (choose, then verify; thinking off) | Reads/writes `clips` (30d) + MP3 file (30m) |
 
 Keep these invariants intact when changing code:
 
 - `transcribe` must stay text + duration only — never summarize and never request timestamps.
 - `captions` runs only when captions are requested and shares `word_timestamps` with `digest`.
 - `digest` calls the summarizer with thinking disabled (`chat_template_kwargs: {"enable_thinking": false}`) and must never hardcode show names, episode text, or sponsor names.
+- `clip` logs each decision (`clip decision`) for path choice, cache hits, anchor, model selection, verification, silence snap, and audio rebuild. Explicit timestamp clips do not call the local model. Query clips choose the smallest matching sentence range, then check that range against neighboring sentences and tighten the boundaries before the final cut.
 
 ---
 
@@ -40,6 +42,7 @@ All cache keys hash the resolved audio file's SHA-256 plus every setting that ch
   - `transcripts` — transcript text + duration/metadata
   - `word_timestamps` — word-level timing JSON
   - `digests` — `full_summary`, `abbreviated_summary`, `keep_ranges_json`
+  - `clips` — `start_seconds`, `end_seconds`, `clip_text`, `reason`, `verified`
   - **Never store raw audio bytes in SQLite.**
 - **30-minute short-lived MP3 cache** (`MCP_DIGEST_AUDIO_DIR`, `MCP_DIGEST_AUDIO_TTL_MINUTES=30`):
   - Returned as a file path (`audio_path`), never base64.
@@ -69,15 +72,16 @@ flowchart LR
 |---|---|
 | `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
 | `internal/config` | Environment loading and validation (`COHERE_*`, `MCP_*`) |
-| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`) + MP3 expiry sweeper |
+| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`, `clip`) + MP3 expiry sweeper |
 | `internal/source` | Local path confinement (`MCP_AUDIO_ROOT`) + URL download with redirect cap and consistent `User-Agent` |
 | `internal/cohere` | Multipart client for `/v1/audio/transcriptions` (plain and `verbose_json` word timestamps) |
 | `internal/media` | `ffprobe` probing, `ffmpeg` oversized split, `silencedetect` parsing, silence-edge snapping with word-time fallback, span merge, and MP3 cut/concat |
 | `internal/captions` | Word grouping, split-chunk offset joining, SRT/WebVTT formatting, and caption lint |
 | `internal/summarizer` | Small OpenAI-compatible `/v1/chat/completions` client (thinking disabled) + `/v1/models` auto-detection |
 | `internal/digest` | Digest orchestration, sentence grouping, keep-range resolution, and 30-minute `AudioStore` |
-| `internal/transcribe` | Pipeline orchestration, `MCP_MAX_IN_FLIGHT` semaphore, `Store` port, and `Run` / `Captions` / `Digest` entrypoints |
-| `internal/cache` | Pure-Go SQLite adapter (`modernc.org/sqlite`, WAL, TTL purge) implementing transcript, word, and digest stores |
+| `internal/clip` | Clip selection, verification, silence snap, and 30-minute MP3 files named `clip-<key>.mp3` |
+| `internal/transcribe` | Pipeline orchestration, `MCP_MAX_IN_FLIGHT` semaphore, `Store` port, and `Run` / `Captions` / `Digest` / `Clip` entrypoints |
+| `internal/cache` | Pure-Go SQLite adapter (`modernc.org/sqlite`, WAL, TTL purge) implementing transcript, word, digest, and clip stores |
 | `scripts/ctm` | Compose launcher (`up [nano\|full]`, `down`, `logs`, `status`, `pull`) |
 
 ---

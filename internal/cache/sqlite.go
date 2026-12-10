@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
@@ -74,6 +75,16 @@ CREATE TABLE IF NOT EXISTS digests (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);
+CREATE TABLE IF NOT EXISTS clips (
+	cache_key TEXT PRIMARY KEY,
+	start_seconds REAL NOT NULL DEFAULT 0,
+	end_seconds REAL NOT NULL DEFAULT 0,
+	clip_text TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	verified INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at);
 `
 	if _, err := sqlDB.Exec(schema); err != nil {
 		_ = sqlDB.Close()
@@ -113,6 +124,62 @@ func (db *DB) PurgeExpired(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cache: purge digests: %w", err)
 	}
+	_, err = db.sql.ExecContext(ctx, `DELETE FROM clips WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge clips: %w", err)
+	}
+	return nil
+}
+
+// GetClip returns a cached clip record when present and fresh.
+func (db *DB) GetClip(ctx context.Context, key string) (clip.Record, bool, error) {
+	var rec clip.Record
+	var verified int
+	var createdAt int64
+	err := db.sql.QueryRowContext(ctx, `
+SELECT start_seconds, end_seconds, clip_text, reason, verified, created_at
+FROM clips WHERE cache_key = ?`, key).Scan(&rec.StartSeconds, &rec.EndSeconds, &rec.ClipText, &rec.Reason, &verified, &createdAt)
+	if err == sql.ErrNoRows {
+		return clip.Record{}, false, nil
+	}
+	if err != nil {
+		return clip.Record{}, false, fmt.Errorf("cache: get clip: %w", err)
+	}
+	if db.ttl > 0 && createdAt < time.Now().Add(-db.ttl).Unix() {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM clips WHERE cache_key = ?`, key)
+		return clip.Record{}, false, nil
+	}
+	rec.Verified = verified != 0
+	if rec.EndSeconds <= rec.StartSeconds {
+		return clip.Record{}, false, nil
+	}
+	return rec, true, nil
+}
+
+// PutClip stores clip boundaries and text. Raw audio is never stored.
+func (db *DB) PutClip(ctx context.Context, key string, rec clip.Record) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("cache: put clip: empty key")
+	}
+	verified := 0
+	if rec.Verified {
+		verified = 1
+	}
+	_, err := db.sql.ExecContext(ctx, `
+INSERT INTO clips (cache_key, start_seconds, end_seconds, clip_text, reason, verified, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	start_seconds=excluded.start_seconds,
+	end_seconds=excluded.end_seconds,
+	clip_text=excluded.clip_text,
+	reason=excluded.reason,
+	verified=excluded.verified,
+	created_at=excluded.created_at
+`, key, rec.StartSeconds, rec.EndSeconds, rec.ClipText, rec.Reason, verified, time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("cache: put clip: %w", err)
+	}
+	_ = db.PurgeExpired(ctx)
 	return nil
 }
 

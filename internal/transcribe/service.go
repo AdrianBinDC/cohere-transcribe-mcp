@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
@@ -28,6 +29,22 @@ type Request struct {
 	Model          string
 	Language       string
 	TranscriptMode string
+}
+
+// ClipRequest is the MCP tool input for clip.
+type ClipRequest struct {
+	Source          string
+	Model           string
+	Language        string
+	TranscriptMode  string
+	SummarizerModel string
+	Query           string
+	StartSeconds    *float64
+	EndSeconds      *float64
+	MaxDurationS    float64
+	PadBeforeS      float64
+	PadAfterS       float64
+	SnapToSilence   bool
 }
 
 // DigestRequest is the MCP tool input for digest.
@@ -296,6 +313,92 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		"keep_ranges", len(out.KeepRanges),
 		"audio_cache_hit", out.CacheHits.Audio,
 		"summary_cache_hit", out.CacheHits.FullSummary,
+		"total_ms", time.Since(start).Milliseconds(),
+	)
+	return out, nil
+}
+
+// Clip extracts one contiguous speech MP3 from a source.
+func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, error) {
+	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
+	start := time.Now()
+	model := req.Model
+	if model == "" {
+		model = s.cfg.Model
+	}
+	resolved, err := source.Resolve(ctx, req.Source, source.Options{
+		AudioRoot:     s.cfg.AudioRoot,
+		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+	})
+	if err != nil {
+		s.log.Error("clip", "request_id", requestID, "stage", "resolve", "err", err)
+		return nil, err
+	}
+	defer resolved.Cleanup()
+
+	contentHash, err := hashFile(resolved.Path)
+	if err != nil {
+		return nil, err
+	}
+	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
+
+	var wordCache captions.WordCache
+	if wc, ok := s.store.(captions.WordCache); ok {
+		wordCache = wc
+	}
+	var clipStore clip.Store
+	if cs, ok := s.store.(clip.Store); ok {
+		clipStore = cs
+	}
+	var transcriptCache digest.TranscriptCache
+	if s.store != nil {
+		transcriptCache = transcriptCacheAdapter{
+			store:       s.store,
+			source:      req.Source,
+			contentHash: contentHash,
+			model:       model,
+		}
+	}
+
+	selector, _ := s.summarizer.(clip.Selector)
+	out, err := clip.Run(ctx, clip.Request{
+		Path:            resolved.Path,
+		ContentHash:     contentHash,
+		TranscriptKey:   transcriptKey,
+		Model:           model,
+		Language:        req.Language,
+		TranscriptMode:  req.TranscriptMode,
+		SummarizerModel: req.SummarizerModel,
+		Query:           req.Query,
+		StartSeconds:    req.StartSeconds,
+		EndSeconds:      req.EndSeconds,
+		MaxDurationS:    req.MaxDurationS,
+		PadBeforeS:      req.PadBeforeS,
+		PadAfterS:       req.PadAfterS,
+		SnapToSilence:   req.SnapToSilence,
+		RequestID:       requestID,
+		Transcripts:     transcriptCache,
+		Words:           wordCache,
+		Clips:           clipStore,
+		Audio:           s.audioStore,
+		ASR:             fileWords{svc: s},
+		Selector:        selector,
+		Log:             s.log,
+	})
+	if err != nil {
+		s.log.Error("clip", "request_id", requestID, "err", err)
+		return nil, err
+	}
+	s.log.Info("clip done",
+		"request_id", requestID,
+		"source_kind", resolved.SourceKind,
+		"host", resolved.Host,
+		"start_seconds", out.StartSeconds,
+		"end_seconds", out.EndSeconds,
+		"duration_s", out.DurationSeconds,
+		"verified", out.Verified,
+		"clip_cache_hit", out.CacheHits.Clip,
+		"audio_cache_hit", out.CacheHits.Audio,
 		"total_ms", time.Since(start).Milliseconds(),
 	)
 	return out, nil
