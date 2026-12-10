@@ -1,0 +1,4 @@
+# Debian package versions churn on mirrors; pinning every apt package is brittle
+# for this slim runtime image. Ignore DL3008; keep other Hadolint rules on.
+ignored:
+  - DL3008
