@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Thin Compose wrapper. Full nano|full profiles land in a follow-up PR.
-# Usage: ./scripts/ctm up|down|logs|status
+# Compose launcher for cohere-transcribe-mcp.
+# Usage:
+#   ./scripts/ctm up [nano|full]
+#   ./scripts/ctm down
+#   ./scripts/ctm logs
+#   ./scripts/ctm status
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,22 +12,45 @@ cd "$ROOT"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/ctm <command>
+Usage: ./scripts/ctm <command> [args]
 
-  up       docker compose up --build -d
-  down     docker compose down
-  logs     docker compose logs -f mcp asr
-  status   curl MCP /healthz and show compose ps
+  up [nano|full]   Start mcp + asr (default: nano)
+  down             Stop the stack
+  logs             Follow mcp + asr logs
+  status           compose ps + MCP /healthz
+  pull             Pull images
 EOF
+}
+
+compose() {
+  local profile="${1:-nano}"
+  shift || true
+  case "$profile" in
+    nano)
+      docker compose "$@"
+      ;;
+    full)
+      docker compose -f docker-compose.yml -f docker-compose.full.yml "$@"
+      ;;
+    *)
+      echo "unknown profile: $profile (want nano|full)" >&2
+      exit 1
+      ;;
+  esac
 }
 
 cmd="${1:-}"
 case "$cmd" in
   up)
-    docker compose up --build -d
-    echo "MCP: http://127.0.0.1:8084/healthz"
+    profile="${2:-nano}"
+    compose "$profile" up --build -d
+    echo "profile=$profile"
+    echo "MCP health: http://127.0.0.1:8084/healthz"
+    echo "MCP endpoint: http://127.0.0.1:8084/mcp"
     ;;
   down)
+    # Tear down either profile's project name (same compose project).
+    docker compose -f docker-compose.yml -f docker-compose.full.yml down 2>/dev/null || true
     docker compose down
     ;;
   logs)
@@ -33,6 +60,10 @@ case "$cmd" in
     docker compose ps
     curl -fsS http://127.0.0.1:8084/healthz || echo "healthz: not ready"
     echo
+    ;;
+  pull)
+    docker compose pull
+    docker compose -f docker-compose.yml -f docker-compose.full.yml pull || true
     ;;
   -h|--help|help|"")
     usage
