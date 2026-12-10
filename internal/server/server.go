@@ -11,17 +11,19 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cache"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 )
 
 // Server is the HTTP front door.
 type Server struct {
-	cfg     config.Config
-	log     *slog.Logger
-	mux     *http.ServeMux
-	started time.Time
-	svc     *transcribe.Service
+	cfg        config.Config
+	log        *slog.Logger
+	mux        *http.ServeMux
+	started    time.Time
+	svc        *transcribe.Service
+	cacheReady bool
 }
 
 type transcribeArgs struct {
@@ -36,12 +38,22 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
+	var store transcribe.Store
+	if cfg.CacheEnabled {
+		db, err := cache.Open(cfg.CacheDB, cfg.CacheTTL())
+		if err != nil {
+			log.Error("cache open failed; continuing without cache", "path", cfg.CacheDB, "err", err)
+		} else {
+			store = db
+		}
+	}
 	s := &Server{
-		cfg:     cfg,
-		log:     log,
-		mux:     http.NewServeMux(),
-		started: time.Now().UTC(),
-		svc:     transcribe.New(cfg, log),
+		cfg:        cfg,
+		log:        log,
+		mux:        http.NewServeMux(),
+		started:    time.Now().UTC(),
+		svc:        transcribe.New(cfg, log, store),
+		cacheReady: store != nil,
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
@@ -104,6 +116,9 @@ func (s *Server) ListenAndServe() error {
 		"cohere_base_url", s.cfg.BaseURL,
 		"model", s.cfg.Model,
 		"mcp", fmt.Sprintf("http://%s/mcp", trimListen(s.cfg.Listen)),
+		"cache_enabled", s.cacheReady,
+		"cache_db", s.cfg.CacheDB,
+		"cache_ttl_days", s.cfg.CacheTTLDays,
 	)
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,

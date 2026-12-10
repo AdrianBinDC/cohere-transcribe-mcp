@@ -34,6 +34,7 @@ type Result struct {
 	Language        string  `json:"language,omitempty"`
 	Model           string  `json:"model"`
 	Chunks          int     `json:"chunks,omitempty"`
+	CacheHit        bool    `json:"cache_hit,omitempty"`
 }
 
 // Service is the sync transcription pipeline.
@@ -41,12 +42,13 @@ type Service struct {
 	cfg      config.Config
 	log      *slog.Logger
 	client   *cohere.Client
+	store    Store
 	sem      chan struct{}
 	inflight atomic.Int32
 }
 
-// New builds a Service with a concurrency semaphore.
-func New(cfg config.Config, log *slog.Logger) *Service {
+// New builds a Service with a concurrency semaphore. store may be nil.
+func New(cfg config.Config, log *slog.Logger, store Store) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -60,7 +62,8 @@ func New(cfg config.Config, log *slog.Logger) *Service {
 			BaseURL:    cfg.BaseURL,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
 		},
-		sem: make(chan struct{}, cfg.MaxInFlight),
+		store: store,
+		sem:   make(chan struct{}, cfg.MaxInFlight),
 	}
 }
 
@@ -98,6 +101,48 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	}
 	defer resolved.Cleanup()
 	downloadMS := time.Since(dlStart).Milliseconds()
+
+	contentHash, err := hashFile(resolved.Path)
+	if err != nil {
+		s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_hash", "err", err)
+	}
+	cacheKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
+
+	if s.store != nil && contentHash != "" {
+		ent, ok, gerr := s.store.Get(ctx, cacheKey)
+		if gerr != nil {
+			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_get", "err", gerr)
+		} else if ok {
+			res := &Result{
+				Text:            ent.Text,
+				DurationSeconds: ent.DurationSeconds,
+				Language:        ent.Language,
+				Model:           ent.Model,
+				Chunks:          ent.Chunks,
+				CacheHit:        true,
+			}
+			if res.Model == "" {
+				res.Model = model
+			}
+			s.log.Info("transcribe done",
+				"request_id", requestID,
+				"stage", "cache",
+				"source_kind", resolved.SourceKind,
+				"host", resolved.Host,
+				"bytes", resolved.Bytes,
+				"audio_duration_s", res.DurationSeconds,
+				"download_ms", downloadMS,
+				"probe_ms", int64(0),
+				"upstream_ms", int64(0),
+				"total_ms", time.Since(start).Milliseconds(),
+				"chars", len(res.Text),
+				"chunks", res.Chunks,
+				"cache_hit", true,
+				"in_flight", s.inflight.Load(),
+			)
+			return res, nil
+		}
+	}
 
 	probeStart := time.Now()
 	probe, err := media.ProbeFile(ctx, resolved.Path)
@@ -153,6 +198,22 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		Model:           model,
 		Chunks:          len(files),
 	}
+
+	if s.store != nil && contentHash != "" && text != "" {
+		if perr := s.store.Put(ctx, Entry{
+			Key:             cacheKey,
+			Source:          req.Source,
+			ContentHash:     contentHash,
+			Text:            text,
+			DurationSeconds: totalDur,
+			Language:        lang,
+			Model:           model,
+			Chunks:          len(files),
+		}); perr != nil {
+			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_put", "err", perr)
+		}
+	}
+
 	s.log.Info("transcribe done",
 		"request_id", requestID,
 		"stage", "done",
@@ -166,6 +227,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		"total_ms", time.Since(start).Milliseconds(),
 		"chars", len(text),
 		"chunks", len(files),
+		"cache_hit", false,
 		"in_flight", s.inflight.Load(),
 	)
 	return res, nil

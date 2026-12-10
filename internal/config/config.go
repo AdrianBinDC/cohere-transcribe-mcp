@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ type Config struct {
 	HTTPTimeout   time.Duration
 	MaxDurationS  float64
 	MaxFileSizeMB int64
+	CacheEnabled  bool
+	CacheDB       string
+	CacheTTLDays  int
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -32,6 +36,15 @@ func Load() (Config, error) {
 		HTTPTimeout:   time.Duration(getenvInt("MCP_HTTP_TIMEOUT_S", 600)) * time.Second,
 		MaxDurationS:  getenvFloat("MCP_MAX_DURATION_S", 3900),
 		MaxFileSizeMB: int64(getenvInt("MCP_MAX_FILE_SIZE_MB", 700)),
+		CacheEnabled:  getenvBool("MCP_CACHE", true),
+		CacheDB:       getenv("MCP_CACHE_DB", ""),
+		CacheTTLDays:  getenvInt("MCP_CACHE_TTL_DAYS", 30),
+	}
+	if cfg.CacheDB == "" {
+		cfg.CacheDB = defaultCacheDB()
+	}
+	if cfg.CacheTTLDays < 0 {
+		return Config{}, fmt.Errorf("MCP_CACHE_TTL_DAYS must be >= 0")
 	}
 	if cfg.MaxInFlight < 1 {
 		return Config{}, fmt.Errorf("MCP_MAX_IN_FLIGHT must be >= 1")
@@ -43,6 +56,22 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COHERE_BASE_URL must not be empty")
 	}
 	return cfg, nil
+}
+
+// CacheTTL returns the cache entry lifetime. Zero means no expiry.
+func (c Config) CacheTTL() time.Duration {
+	if c.CacheTTLDays <= 0 {
+		return 0
+	}
+	return time.Duration(c.CacheTTLDays) * 24 * time.Hour
+}
+
+func defaultCacheDB() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "cache.db"
+	}
+	return filepath.Join(home, ".local", "share", "cohere-transcribe-mcp", "cache.db")
 }
 
 func getenv(key, fallback string) string {
@@ -74,4 +103,19 @@ func getenvFloat(key string, fallback float64) float64 {
 		return fallback
 	}
 	return n
+}
+
+func getenvBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	switch v {
+	case "0", "false", "off", "no":
+		return false
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return fallback
+	}
 }

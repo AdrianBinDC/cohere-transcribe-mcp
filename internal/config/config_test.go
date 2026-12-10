@@ -1,21 +1,12 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestLoadDefaults(t *testing.T) {
-	t.Setenv("MCP_LISTEN", "")
-	t.Setenv("COHERE_BASE_URL", "")
-	t.Setenv("COHERE_MODEL", "")
-	t.Setenv("MCP_MAX_IN_FLIGHT", "")
-	t.Setenv("MCP_HTTP_TIMEOUT_S", "")
-	t.Setenv("MCP_MAX_DURATION_S", "")
-	t.Setenv("MCP_MAX_FILE_SIZE_MB", "")
-
-	// Clear then rely on defaults via empty env — Load uses fallbacks when unset.
-	// t.Setenv("", "") still sets; use clear by setting known values then override.
 	t.Setenv("MCP_LISTEN", ":8084")
 	t.Setenv("COHERE_BASE_URL", "http://127.0.0.1:8011")
 	t.Setenv("COHERE_MODEL", "cohere-nano")
@@ -23,6 +14,9 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_HTTP_TIMEOUT_S", "600")
 	t.Setenv("MCP_MAX_DURATION_S", "3900")
 	t.Setenv("MCP_MAX_FILE_SIZE_MB", "700")
+	t.Setenv("MCP_CACHE", "")
+	t.Setenv("MCP_CACHE_DB", "")
+	t.Setenv("MCP_CACHE_TTL_DAYS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -42,6 +36,38 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.HTTPTimeout != 600*time.Second {
 		t.Fatalf("HTTPTimeout=%v", cfg.HTTPTimeout)
+	}
+	if !cfg.CacheEnabled {
+		t.Fatal("CacheEnabled should default true")
+	}
+	if cfg.CacheTTLDays != 30 {
+		t.Fatalf("CacheTTLDays=%d", cfg.CacheTTLDays)
+	}
+	if cfg.CacheDB == "" || !strings.HasSuffix(cfg.CacheDB, "cohere-transcribe-mcp/cache.db") {
+		t.Fatalf("CacheDB=%q", cfg.CacheDB)
+	}
+}
+
+func TestLoadCacheDisabled(t *testing.T) {
+	t.Setenv("MCP_LISTEN", ":8084")
+	t.Setenv("COHERE_BASE_URL", "http://127.0.0.1:8011")
+	t.Setenv("MCP_MAX_IN_FLIGHT", "8")
+	t.Setenv("MCP_CACHE", "0")
+	t.Setenv("MCP_CACHE_DB", "/data/cache.db")
+	t.Setenv("MCP_CACHE_TTL_DAYS", "7")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheEnabled {
+		t.Fatal("expected cache disabled")
+	}
+	if cfg.CacheDB != "/data/cache.db" {
+		t.Fatalf("CacheDB=%q", cfg.CacheDB)
+	}
+	if cfg.CacheTTL() != 7*24*time.Hour {
+		t.Fatalf("ttl=%v", cfg.CacheTTL())
 	}
 }
 

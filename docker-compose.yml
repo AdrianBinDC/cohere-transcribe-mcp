@@ -14,6 +14,11 @@ services:
       COHERE_MODEL: ${COHERE_MODEL:-cohere-nano}
       MCP_LISTEN: ":8084"
       MCP_MAX_IN_FLIGHT: ${MCP_MAX_IN_FLIGHT:-8}
+      MCP_CACHE_DB: /data/cache.db
+      MCP_CACHE: ${MCP_CACHE:-1}
+      MCP_CACHE_TTL_DAYS: ${MCP_CACHE_TTL_DAYS:-30}
+    volumes:
+      - mcp-cache:/data
     depends_on:
       asr:
         condition: service_healthy
@@ -62,3 +67,6 @@ services:
       - ${MAX_NUM_SEQS:-8}
       - --max-num-batched-tokens
       - ${MAX_NUM_BATCHED_TOKENS:-8192}
+
+volumes:
+  mcp-cache:

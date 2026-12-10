@@ -25,7 +25,8 @@ Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 `transcribe(source, model?, language?, transcript_mode?)`
 
 - `source`: local path (optional `MCP_AUDIO_ROOT` jail) or URL (redirects followed, e.g. podcast CDNs)
-- Returns JSON: `text`, `duration_seconds`, `model`, optional `language` / `chunks`
+- Returns JSON: `text`, `duration_seconds`, `model`, optional `language` / `chunks` / `cache_hit`
+- Persists transcripts in SQLite (on by default, 30-day TTL) so repeat `transcribe` of the same audio skips the GPU
 - Does **not** summarize, fetch RSS, or queue jobs
 
 ## Ops
