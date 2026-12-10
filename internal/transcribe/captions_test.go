@@ -73,12 +73,24 @@ func TestCaptionsCacheHitSkipsTimestampRequest(t *testing.T) {
 	if first.CacheHit || first.CueCount != 1 || first.SRT == "" || first.VTT == "" {
 		t.Fatalf("first=%#v", first)
 	}
+	if issues := captions.LintSRT(first.SRT); len(issues) > 0 {
+		t.Fatalf("srt lint: %v", issues)
+	}
+	if issues := captions.LintVTT(first.VTT); len(issues) > 0 {
+		t.Fatalf("vtt lint: %v", issues)
+	}
 	second, err := svc.Captions(context.Background(), Request{Source: f})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !second.CacheHit {
 		t.Fatalf("second=%#v", second)
+	}
+	if issues := captions.LintSRT(second.SRT); len(issues) > 0 {
+		t.Fatalf("cached srt lint: %v", issues)
+	}
+	if issues := captions.LintVTT(second.VTT); len(issues) > 0 {
+		t.Fatalf("cached vtt lint: %v", issues)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("timestamp requests=%d", calls.Load())

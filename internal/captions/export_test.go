@@ -59,6 +59,12 @@ func TestExportReusesCachedWords(t *testing.T) {
 	if got.SRT == "" || got.VTT == "" {
 		t.Fatalf("missing captions: %#v", got)
 	}
+	if issues := LintSRT(got.SRT); len(issues) > 0 {
+		t.Fatalf("srt lint: %v", issues)
+	}
+	if issues := LintVTT(got.VTT); len(issues) > 0 {
+		t.Fatalf("vtt lint: %v", issues)
+	}
 }
 
 func TestExportStoresWordsOnMiss(t *testing.T) {
@@ -82,5 +88,11 @@ func TestExportStoresWordsOnMiss(t *testing.T) {
 	}
 	if len(cache.words["miss"]) != 2 {
 		t.Fatalf("stored=%#v", cache.words["miss"])
+	}
+	if issues := LintSRT(got.SRT); len(issues) > 0 {
+		t.Fatalf("srt lint: %v", issues)
+	}
+	if issues := LintVTT(got.VTT); len(issues) > 0 {
+		t.Fatalf("vtt lint: %v", issues)
 	}
 }

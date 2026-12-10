@@ -22,6 +22,7 @@ func TestGroupStartsNewCueAtSentenceEnd(t *testing.T) {
 	if cues[1].Text != "Next line." {
 		t.Fatalf("second=%#v", cues[1])
 	}
+	assertCaptionsParseCleanly(t, cues)
 }
 
 func TestGroupSplitsLongCue(t *testing.T) {
@@ -40,6 +41,7 @@ func TestGroupSplitsLongCue(t *testing.T) {
 	if cues[1].Text != "three" {
 		t.Fatalf("second=%#v", cues[1])
 	}
+	assertCaptionsParseCleanly(t, cues)
 }
 
 func TestSRTUsesCommaTimes(t *testing.T) {
@@ -47,6 +49,9 @@ func TestSRTUsesCommaTimes(t *testing.T) {
 	want := "1\n00:00:00,320 --> 00:00:01,200\nHello there.\n"
 	if got != want {
 		t.Fatalf("srt=%q", got)
+	}
+	if issues := LintSRT(got); len(issues) > 0 {
+		t.Fatalf("srt lint: %v", issues)
 	}
 }
 
@@ -60,6 +65,9 @@ func TestVTTHasHeaderAndPeriodTimes(t *testing.T) {
 	}
 	if strings.Contains(got, ",") {
 		t.Fatalf("vtt used comma times: %q", got)
+	}
+	if issues := LintVTT(got); len(issues) > 0 {
+		t.Fatalf("vtt lint: %v", issues)
 	}
 }
 
