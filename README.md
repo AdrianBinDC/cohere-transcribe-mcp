@@ -14,13 +14,13 @@ This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay
 - **Built for real-world podcasts** — follows CDN redirects automatically, splits multi-hour audio over ~65 minutes on the client side, and transcribes chunks in parallel (`MCP_MAX_IN_FLIGHT`).
 - **Low-footprint by default** — boots with **Cohere Transcribe 2.0 Nano (450M)** for shared-GPU co-tenancy, or switches to **Transcribe 2.0 (2B)** with `./scripts/ctm up full`.
 
-```text
-                       ┌──────────────────────────┐
-                       │  mcp (:8084/mcp)         │
-MCP client (Hermes) ──►│  Go HTTP MCP + ffmpeg    ├──multipart──► asr (:8011 / vLLM)
-                       │  SQLite (30d JSON cache) │
-                       │  MP3 dir (30m TTL)       ├──digest only─► local LLM (:8000 / chat/completions)
-                       └──────────────────────────┘
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(Hermes / Agent)"] -->|"HTTP POST /mcp"| MCP["cohere-transcribe-mcp<br/>:8084 + ffmpeg"]
+    MCP -->|"multipart audio"| ASR["Cohere Transcribe vLLM<br/>:8011 /v1/audio/transcriptions"]
+    MCP -.->|"digest only · thinking off"| LLM["Local Summarizer LLM<br/>:8000 /v1/chat/completions"]
+    MCP <-->|"30-day JSON cache"| DB[("SQLite WAL<br/>transcripts · words · digests")]
+    MCP -->|"30-min TTL"| MP3["Abbreviated MP3s<br/>MCP_DIGEST_AUDIO_DIR"]
 ```
 
 ---
@@ -104,6 +104,21 @@ Example response:
 ## Caching & no-repeat-work rules
 
 All cache entries are keyed by **audio content SHA-256 + effective settings** (model, language, transcript mode, and summarizer model for digests). Raw source audio is **never** stored in SQLite.
+
+```mermaid
+flowchart TD
+    Start["digest(source)"] --> Resolve["Resolve path or URL + SHA-256 hash"]
+    Resolve --> CheckJSON{"Digest JSON in SQLite?<br/>(30-day TTL)"}
+    CheckJSON -->|"Hit"| CheckMP3{"MP3 fresh on disk?<br/>(30-min TTL)"}
+    CheckMP3 -->|"Hit"| Return["Return summaries + audio_path<br/>(0 ASR · 0 LLM · 0 cut)"]
+    CheckMP3 -->|"Expired"| Rebuild["Cut & join MP3 from cached keep_ranges<br/>(0 ASR · 0 LLM)"] --> Return
+    CheckJSON -->|"Miss"| ASR["Reuse or fetch transcript + word timestamps"]
+    ASR --> Full["Full summary (local LLM)"]
+    Full --> Keep["Choose keep_ranges + snap to silence"]
+    Keep --> Cut["Cut & join short MP3 (30-min TTL)"]
+    Cut --> Short["Abbreviated summary of kept text"]
+    Short --> Save["Save JSON to SQLite (30-day TTL)"] --> Return
+```
 
 | Artifact | Storage | Lifetime | Repeat behavior |
 |---|---|---|---|

@@ -51,6 +51,20 @@ All cache keys hash the resolved audio file's SHA-256 plus every setting that ch
 
 ## Module map
 
+```mermaid
+flowchart LR
+    Server["internal/server<br/>/healthz · /mcp"] --> Transcribe["internal/transcribe<br/>orchestration + semaphore"]
+    Transcribe --> Source["internal/source<br/>path jail · URL download"]
+    Transcribe --> Cohere["internal/cohere<br/>vLLM ASR client"]
+    Transcribe --> Media["internal/media<br/>ffprobe · split · silence · cut"]
+    Transcribe --> Captions["internal/captions<br/>SRT & WebVTT"]
+    Transcribe --> Digest["internal/digest<br/>keep ranges · 30m MP3 store"]
+    Digest --> Summarizer["internal/summarizer<br/>chat-completions client"]
+    Digest --> Media
+    Server --> Cache["internal/cache<br/>SQLite WAL (30d JSON)"]
+    Transcribe -.-> Cache
+```
+
 | Path | Responsibility |
 |---|---|
 | `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
