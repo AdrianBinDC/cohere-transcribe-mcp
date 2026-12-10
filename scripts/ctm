@@ -60,6 +60,12 @@ case "$cmd" in
     docker compose ps
     curl -fsS http://127.0.0.1:8084/healthz || echo "healthz: not ready"
     echo
+    echo "MCP caps (container env):"
+    docker compose exec -T mcp sh -c 'printf "  MCP_MAX_DURATION_S=%s\n  MCP_MAX_FILE_SIZE_MB=%s\n  MCP_MAX_IN_FLIGHT=%s\n  COHERE_MODEL=%s\n" "${MCP_MAX_DURATION_S:-}" "${MCP_MAX_FILE_SIZE_MB:-}" "${MCP_MAX_IN_FLIGHT:-}" "${COHERE_MODEL:-}"' 2>/dev/null \
+      || echo "  (mcp not running)"
+    echo "ASR caps (container env):"
+    docker compose exec -T asr sh -c 'printf "  VLLM_MAX_AUDIO_DECODE_DURATION_S=%s\n  VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=%s\n  VLLM_MAX_AUDIO_DECODE_BYTES=%s\n" "${VLLM_MAX_AUDIO_DECODE_DURATION_S:-}" "${VLLM_MAX_AUDIO_CLIP_FILESIZE_MB:-}" "${VLLM_MAX_AUDIO_DECODE_BYTES:-}"' 2>/dev/null \
+      || echo "  (asr not running)"
     ;;
   pull)
     docker compose pull

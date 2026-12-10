@@ -8,7 +8,7 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 
 1. Need Docker with GPU access for `asr`; `ffmpeg`/`ffprobe` ship in the MCP image.
 2. From the repo root: `./scripts/ctm up` (or `up full`).
-3. Wait until ASR logs show startup complete (tens of seconds with a warm HF cache; longer on first download).
+3. Compose waits until ASR `/health` is healthy before starting MCP (warm cache: tens of seconds to a couple minutes; first weight download longer). Do not call `transcribe` until `curl -fsS http://127.0.0.1:8084/healthz` succeeds.
 4. `curl -fsS http://127.0.0.1:8084/healthz`
 5. Point Hermes at **`http://127.0.0.1:8084/mcp`**.
 6. Call `transcribe` with an `audio_url` from rss-reader (or a local path). Hermes summarizes — this MCP only returns transcript text + duration.
@@ -44,6 +44,22 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 - No diarization, free-form prompts, or stdio transport (HTTP only).
 - Do not bake weights into the MCP image.
 - Run **one** ASR profile at a time on shared GPUs (`nano` vs `full`).
+
+## Long-audio caps (keep these matched)
+
+MCP splits when **either** duration or compressed size exceeds its knobs. vLLM also enforces decode limits independently — raising only one side will still fail.
+
+| Knob | Default | Role |
+|---|---|---|
+| `MCP_MAX_DURATION_S` | `3900` | MCP split threshold (keep under ASR duration) |
+| `MCP_MAX_FILE_SIZE_MB` | `700` | MCP split / reject threshold |
+| `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `4000` | ASR max decoded seconds per request (~66.7 min) |
+| `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `700` | ASR max compressed upload |
+| `VLLM_MAX_AUDIO_DECODE_BYTES` | `536870912` (512 MiB) | ASR float32 PCM RAM guard |
+
+Rough math: 16 kHz mono float32 ≈ **64 KB/s** of decoded PCM. So 512 MiB ≈ **~2.2 h** of audio even if duration env is higher. Multi-hour single-request needs **both** a higher duration **and** a higher `VLLM_MAX_AUDIO_DECODE_BYTES` (and matching MCP thresholds). Prefer keeping Spark co-tenant defaults and letting MCP split + parallelize chunks instead of raising caps casually.
+
+`./scripts/ctm status` prints the effective MCP/ASR cap env from Compose.
 
 ## Verification
 

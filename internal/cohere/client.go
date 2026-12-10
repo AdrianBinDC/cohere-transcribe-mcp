@@ -84,7 +84,7 @@ func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*Transc
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("transcribe: upstream: %w", err)
+		return nil, 0, fmt.Errorf("transcribe: upstream unreachable at %s — is asr ready? (%w)", c.BaseURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
