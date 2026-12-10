@@ -39,6 +39,8 @@ Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
 JSON logs include `download_ms`, `upstream_ms`, `total_ms`, and `in_flight` so you can see CDN vs GPU bottlenecks.
 
+Long files over ~65 minutes are split client-side; chunks upload in parallel (`MCP_MAX_IN_FLIGHT`). Keep MCP and vLLM duration/size/**decode-bytes** caps matched — see [AGENTS.md](AGENTS.md).
+
 See [AGENTS.md](AGENTS.md) for env knobs, verification, and agent setup.
 
 ## License
