@@ -1,0 +1,59 @@
+# Agents
+
+`cohere-transcribe-mcp` is an HTTP MCP server that POSTs audio to an already-running Cohere Transcribe vLLM endpoint (`COHERE_BASE_URL`). It does **not** load model weights.
+
+Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). The same MCP talks to Transcribe 2.0 (2B) when that endpoint/model id is configured.
+
+## Setup (clone → running)
+
+1. Need Docker with GPU access for the `asr` service; `ffmpeg`/`ffprobe` on the MCP image.
+2. From the repo root: `docker compose up --build` (ASR defaults to Nano). A `./scripts/ctm` launcher lands soon (`up nano` / `up full`).
+3. Wait until ASR logs show startup complete; then `curl -fsS http://127.0.0.1:8084/healthz`.
+4. Point Hermes (or any MCP HTTP client) at `http://127.0.0.1:8084`.
+5. Tool surface (next PRs): `transcribe(source, model=…)` — path or audio URL → transcript text + duration. No summarization, no RSS, no job queue.
+
+## Module map
+
+- `cmd/cohere-transcribe-mcp` — process entrypoint
+- `internal/config` — env loading (`COHERE_*`, `MCP_*`)
+- `internal/server` — HTTP `/healthz` (MCP tools arrive in follow-up PRs)
+
+## Env knobs
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_LISTEN` | `:8084` | HTTP listen address |
+| `COHERE_BASE_URL` | `http://127.0.0.1:8011` | Upstream vLLM (Compose: `http://asr:8000`) |
+| `COHERE_MODEL` | `cohere-nano` | Model id sent to `/v1/audio/transcriptions` |
+| `MCP_AUDIO_ROOT` | empty | Optional path jail for local files |
+| `MCP_MAX_IN_FLIGHT` | `8` | Client-side concurrency semaphore |
+| `MCP_MAX_DURATION_S` | `3900` | Split threshold (under vLLM ~4000s) |
+| `MCP_MAX_FILE_SIZE_MB` | `700` | Split threshold |
+
+## Model constraints
+
+- No PCM normalize by default — vLLM resamples to 16 kHz mono.
+- Split with `ffmpeg` only over duration/size caps — not Nemotron token math.
+- No diarization, free-form prompts, or stdio transport (HTTP only).
+- Do not bake weights into the MCP image.
+
+## Verification
+
+Tests do **not** need a GPU or live ASR. Before committing or opening a PR:
+
+```bash
+gofmt -l .   # must print nothing
+go vet ./...
+golangci-lint run
+go test ./... -count=1
+# when scripts/ exist: shellcheck scripts/*
+hadolint Dockerfile
+actionlint
+docker build -t cohere-transcribe-mcp:ci .
+```
+
+## Do not publish
+
+- Do not commit large audio files or transcripts.
+- Do not put episode titles, politician names, or partisan show names in commits, PRs, issues, or docs.
+- Do not include personal or machine-specific local paths in commits, PRs, issues, or docs.

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Thin Compose wrapper. Full nano|full profiles land in a follow-up PR.
+# Usage: ./scripts/ctm up|down|logs|status
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/ctm <command>
+
+  up       docker compose up --build -d
+  down     docker compose down
+  logs     docker compose logs -f mcp asr
+  status   curl MCP /healthz and show compose ps
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  up)
+    docker compose up --build -d
+    echo "MCP: http://127.0.0.1:8084/healthz"
+    ;;
+  down)
+    docker compose down
+    ;;
+  logs)
+    docker compose logs -f mcp asr
+    ;;
+  status)
+    docker compose ps
+    curl -fsS http://127.0.0.1:8084/healthz || echo "healthz: not ready"
+    echo
+    ;;
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    echo "unknown command: $cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

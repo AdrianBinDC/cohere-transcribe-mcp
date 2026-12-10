@@ -1,0 +1,33 @@
+# Binaries
+/cohere-transcribe-mcp
+/bin/
+/dist/
+*.exe
+
+# Go
+vendor/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local work / audio (never commit)
+/data/
+/tmp/
+testdata/audio/
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+
+# Coverage
+coverage.out
+coverage.html
