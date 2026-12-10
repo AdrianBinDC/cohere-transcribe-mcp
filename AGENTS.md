@@ -8,7 +8,7 @@ Default model is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./scripts/
 
 1. Need Docker with GPU access for `asr`; `ffmpeg`/`ffprobe` ship in the MCP image.
 2. From the repo root: `./scripts/ctm up` (or `up full`).
-3. Wait until ASR logs show startup complete (tens of seconds with a warm HF cache; longer on first download).
+3. Compose waits until ASR `/health` is healthy before starting MCP (warm cache: tens of seconds to a couple minutes; first weight download longer). Do not call `transcribe` until `curl -fsS http://127.0.0.1:8084/healthz` succeeds.
 4. `curl -fsS http://127.0.0.1:8084/healthz`
 5. Point Hermes at **`http://127.0.0.1:8084/mcp`**.
 6. Call `transcribe` with an `audio_url` from rss-reader (or a local path). Hermes summarizes — this MCP only returns transcript text + duration.

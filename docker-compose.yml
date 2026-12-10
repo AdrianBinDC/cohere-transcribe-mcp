@@ -15,7 +15,8 @@ services:
       MCP_LISTEN: ":8084"
       MCP_MAX_IN_FLIGHT: ${MCP_MAX_IN_FLIGHT:-8}
     depends_on:
-      - asr
+      asr:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8084/healthz"]
       interval: 30s
@@ -23,7 +24,7 @@ services:
       retries: 3
       start_period: 5s
 
-  # Default = Nano. Full (2B) profile/flags land with scripts/ctm in a follow-up PR.
+  # Default = Nano. Full (2B) via ./scripts/ctm up full.
   asr:
     image: vllm/vllm-openai:cohere-asr-v2
     gpus: all
@@ -39,7 +40,13 @@ services:
       VLLM_MAX_AUDIO_DECODE_DURATION_S: ${VLLM_MAX_AUDIO_DECODE_DURATION_S:-4000}
       VLLM_MAX_AUDIO_CLIP_FILESIZE_MB: ${VLLM_MAX_AUDIO_CLIP_FILESIZE_MB:-700}
       VLLM_MAX_AUDIO_DECODE_BYTES: ${VLLM_MAX_AUDIO_DECODE_BYTES:-536870912}
-    # Model + flags are selected by compose override files / ctm script in a later PR.
+    # vLLM OpenAI image serves /health once the API is up (after weight load).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
     command:
       - CohereLabs/cohere-transcribe-2.0-nano-vllm
       - --served-model-name
