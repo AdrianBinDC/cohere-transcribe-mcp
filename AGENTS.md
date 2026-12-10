@@ -47,7 +47,7 @@ go vet ./...
 golangci-lint run
 go test ./... -count=1
 # when scripts/ exist: shellcheck scripts/*
-hadolint Dockerfile
+hadolint --config .hadolint.yaml Dockerfile
 actionlint
 docker build -t cohere-transcribe-mcp:ci .
 ```

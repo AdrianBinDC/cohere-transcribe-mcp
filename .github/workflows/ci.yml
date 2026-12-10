@@ -59,7 +59,7 @@ jobs:
           fi
 
       - name: Hadolint Dockerfile
-        run: hadolint Dockerfile
+        run: hadolint --config .hadolint.yaml Dockerfile
 
       - name: Install actionlint
         run: |
