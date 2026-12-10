@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
@@ -40,14 +42,16 @@ type Service struct {
 	log      *slog.Logger
 	client   *cohere.Client
 	sem      chan struct{}
-	mu       sync.Mutex
-	inflight int
+	inflight atomic.Int32
 }
 
 // New builds a Service with a concurrency semaphore.
 func New(cfg config.Config, log *slog.Logger) *Service {
 	if log == nil {
 		log = slog.Default()
+	}
+	if cfg.MaxInFlight < 1 {
+		cfg.MaxInFlight = 1
 	}
 	return &Service{
 		cfg: cfg,
@@ -60,26 +64,16 @@ func New(cfg config.Config, log *slog.Logger) *Service {
 	}
 }
 
+type chunkOut struct {
+	text     string
+	duration float64
+	language string
+}
+
 // Run executes one transcription job.
 func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
 	start := time.Now()
-
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	s.mu.Lock()
-	s.inflight++
-	inflight := s.inflight
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.inflight--
-		s.mu.Unlock()
-	}()
 
 	model := req.Model
 	if model == "" {
@@ -89,7 +83,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	s.log.Info("transcribe start",
 		"request_id", requestID,
 		"stage", "resolve",
-		"in_flight", inflight,
+		"in_flight", s.inflight.Load(),
 		"max_in_flight", s.cfg.MaxInFlight,
 	)
 
@@ -109,7 +103,6 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	probe, err := media.ProbeFile(ctx, resolved.Path)
 	probeMS := time.Since(probeStart).Milliseconds()
 	if err != nil {
-		// Probe is best-effort for exotic containers; continue without duration.
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
 		probe = &media.Probe{SizeBytes: resolved.Bytes}
 	}
@@ -131,29 +124,23 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		files = parts
 	}
 
-	var texts []string
-	var totalDur float64
-	var lang string
 	upStart := time.Now()
-	for i, f := range files {
-		up, status, err := s.client.Transcribe(ctx, cohere.TranscribeRequest{
-			FilePath:       f,
-			Model:          model,
-			Language:       req.Language,
-			TranscriptMode: req.TranscriptMode,
-		})
-		if err != nil {
-			s.log.Error("transcribe", "request_id", requestID, "stage", "upstream",
-				"upstream_status", status, "chunk", i, "err", err)
-			return nil, err
-		}
-		texts = append(texts, strings.TrimSpace(up.Text))
-		totalDur += up.Duration
-		if up.Language != "" {
-			lang = up.Language
-		}
+	outs, err := s.transcribeFiles(ctx, files, req, model, requestID)
+	if err != nil {
+		return nil, err
 	}
 	upstreamMS := time.Since(upStart).Milliseconds()
+
+	texts := make([]string, 0, len(outs))
+	var totalDur float64
+	var lang string
+	for _, o := range outs {
+		texts = append(texts, o.text)
+		totalDur += o.duration
+		if o.language != "" {
+			lang = o.language
+		}
+	}
 	if totalDur == 0 && probe != nil {
 		totalDur = probe.DurationS
 	}
@@ -179,7 +166,48 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		"total_ms", time.Since(start).Milliseconds(),
 		"chars", len(text),
 		"chunks", len(files),
-		"in_flight", inflight,
+		"in_flight", s.inflight.Load(),
 	)
 	return res, nil
+}
+
+func (s *Service) transcribeFiles(ctx context.Context, files []string, req Request, model, requestID string) ([]chunkOut, error) {
+	outs := make([]chunkOut, len(files))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(s.cfg.MaxInFlight)
+	for i, f := range files {
+		i, f := i, f
+		g.Go(func() error {
+			select {
+			case s.sem <- struct{}{}:
+				defer func() { <-s.sem }()
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+			s.inflight.Add(1)
+			defer s.inflight.Add(-1)
+
+			up, status, err := s.client.Transcribe(gctx, cohere.TranscribeRequest{
+				FilePath:       f,
+				Model:          model,
+				Language:       req.Language,
+				TranscriptMode: req.TranscriptMode,
+			})
+			if err != nil {
+				s.log.Error("transcribe", "request_id", requestID, "stage", "upstream",
+					"upstream_status", status, "chunk", i, "err", err)
+				return err
+			}
+			outs[i] = chunkOut{
+				text:     strings.TrimSpace(up.Text),
+				duration: up.Duration,
+				language: up.Language,
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return outs, nil
 }

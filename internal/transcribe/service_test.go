@@ -8,7 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 )
@@ -29,15 +32,12 @@ func TestRunHappyPath(t *testing.T) {
 		BaseURL:       srv.URL,
 		Model:         "cohere-nano",
 		MaxInFlight:   2,
-		HTTPTimeout:   0, // client default path still works via Timeout 0 = no timeout
+		HTTPTimeout:   time.Minute,
 		MaxDurationS:  3900,
 		MaxFileSizeMB: 700,
 	}
-	// Force HTTP client via service construction — Timeout 0 is ok for tests.
 	svc := New(cfg, slog.Default())
 	svc.client.HTTPClient = srv.Client()
-
-	// Skip ffprobe failure by... if ffprobe missing, service continues. Fine.
 
 	out, err := svc.Run(context.Background(), Request{Source: f})
 	if err != nil {
@@ -45,5 +45,60 @@ func TestRunHappyPath(t *testing.T) {
 	}
 	if out.Text != "hi there" || out.Model != "cohere-nano" {
 		t.Fatalf("%+v", out)
+	}
+}
+
+func TestTranscribeFilesParallel(t *testing.T) {
+	var inflight atomic.Int32
+	var peak atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inflight.Add(1)
+		defer inflight.Add(-1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": "chunk", "duration": 1.0})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	files := make([]string, 4)
+	for i := range files {
+		p := filepath.Join(dir, "part-"+strconv.Itoa(i)+".wav")
+		if err := os.WriteFile(p, []byte("RIFF"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files[i] = p
+	}
+
+	cfg := config.Config{
+		BaseURL:     srv.URL,
+		Model:       "cohere-nano",
+		MaxInFlight: 4,
+		HTTPTimeout: time.Minute,
+	}
+	svc := New(cfg, slog.Default())
+	svc.client.HTTPClient = srv.Client()
+
+	start := time.Now()
+	outs, err := svc.transcribeFiles(context.Background(), files, Request{}, "cohere-nano", "test")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 4 {
+		t.Fatalf("outs=%d", len(outs))
+	}
+	if peak.Load() < 2 {
+		t.Fatalf("expected parallel upstream calls, peak=%d", peak.Load())
+	}
+	// Serial would be ~320ms; parallel should be well under that.
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("too slow for parallel chunks: %v (peak=%d)", elapsed, peak.Load())
 	}
 }
