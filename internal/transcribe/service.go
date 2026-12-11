@@ -29,11 +29,16 @@ type Request struct {
 	Model          string
 	Language       string
 	TranscriptMode string
+	Podcast        string
+	Episode        string
 }
 
 // ClipRequest is the MCP tool input for clip.
 type ClipRequest struct {
 	Source          string
+	ContentHash     string
+	Podcast         string
+	Episode         string
 	Model           string
 	Language        string
 	TranscriptMode  string
@@ -50,6 +55,8 @@ type ClipRequest struct {
 // DigestRequest is the MCP tool input for digest.
 type DigestRequest struct {
 	Source          string
+	Podcast         string
+	Episode         string
 	Model           string
 	Language        string
 	TranscriptMode  string
@@ -68,15 +75,16 @@ type Result struct {
 
 // Service is the sync transcription pipeline.
 type Service struct {
-	cfg        config.Config
-	log        *slog.Logger
-	client     *cohere.Client
-	summarizer digest.Summarizer
-	audioStore *digest.AudioStore
-	mediaOps   digest.MediaOps
-	store      Store
-	sem        chan struct{}
-	inflight   atomic.Int32
+	cfg          config.Config
+	log          *slog.Logger
+	client       *cohere.Client
+	summarizer   digest.Summarizer
+	audioStore   *digest.AudioStore
+	mediaOps     digest.MediaOps
+	clipMediaOps clip.MediaOps
+	store        Store
+	sem          chan struct{}
+	inflight     atomic.Int32
 }
 
 // New builds a Service with a concurrency semaphore. store may be nil.
@@ -265,15 +273,10 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		return nil, err
 	}
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
+	s.recordMetadata(ctx, resolved, req.Source, contentHash, 0, req.Podcast, req.Episode)
 
-	var wordCache captions.WordCache
-	if wc, ok := s.store.(captions.WordCache); ok {
-		wordCache = wc
-	}
-	var digestStore digest.Store
-	if ds, ok := s.store.(digest.Store); ok {
-		digestStore = ds
-	}
+	wordCache := s.wordCacheFor(contentHash)
+	digestStore := s.digestStoreFor(contentHash)
 	var transcriptCache digest.TranscriptCache
 	if s.store != nil {
 		transcriptCache = transcriptCacheAdapter{
@@ -304,6 +307,9 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		s.log.Error("digest", "request_id", requestID, "err", err)
 		return nil, err
 	}
+	if out.OriginalDurationSeconds > 0 {
+		s.recordMetadata(ctx, resolved, req.Source, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
+	}
 	s.log.Info("digest done",
 		"request_id", requestID,
 		"source_kind", resolved.SourceKind,
@@ -318,7 +324,7 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	return out, nil
 }
 
-// Clip extracts one contiguous speech MP3 from a source.
+// Clip extracts one contiguous speech MP3 from a source or cached content_hash.
 func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, error) {
 	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
 	start := time.Now()
@@ -326,35 +332,21 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	if model == "" {
 		model = s.cfg.Model
 	}
-	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:     s.cfg.AudioRoot,
-		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
-	})
+	resolved, sourceHint, contentHash, meta, err := s.resolveClipSource(ctx, req, requestID)
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
 	defer resolved.Cleanup()
 
-	contentHash, err := hashFile(resolved.Path)
-	if err != nil {
-		return nil, err
-	}
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
-
-	var wordCache captions.WordCache
-	if wc, ok := s.store.(captions.WordCache); ok {
-		wordCache = wc
-	}
-	var clipStore clip.Store
-	if cs, ok := s.store.(clip.Store); ok {
-		clipStore = cs
-	}
+	wordCache := s.wordCacheFor(contentHash)
+	clipStore := s.clipStoreFor(contentHash)
 	var transcriptCache digest.TranscriptCache
 	if s.store != nil {
 		transcriptCache = transcriptCacheAdapter{
 			store:       s.store,
-			source:      req.Source,
+			source:      sourceHint,
 			contentHash: contentHash,
 			model:       model,
 		}
@@ -363,7 +355,11 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	selector, _ := s.summarizer.(clip.Selector)
 	out, err := clip.Run(ctx, clip.Request{
 		Path:            resolved.Path,
-		SourceHint:      req.Source,
+		SourceHint:      sourceHint,
+		PodcastSlug:     meta.PodcastSlug,
+		EpisodeSlug:     meta.EpisodeSlug,
+		PodcastHint:     req.Podcast,
+		EpisodeHint:     req.Episode,
 		ContentHash:     contentHash,
 		TranscriptKey:   transcriptKey,
 		Model:           model,
@@ -384,11 +380,15 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		Audio:           s.audioStore,
 		ASR:             fileWords{svc: s},
 		Selector:        selector,
+		Media:           s.clipMediaOps,
 		Log:             s.log,
 	})
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "err", err)
 		return nil, err
+	}
+	if out.OriginalDurationSeconds > 0 && meta.DurationSeconds == 0 {
+		s.recordMetadata(ctx, resolved, sourceHint, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
 	}
 	s.log.Info("clip done",
 		"request_id", requestID,
@@ -403,6 +403,19 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		"total_ms", time.Since(start).Milliseconds(),
 	)
 	return out, nil
+}
+
+// Lookup searches stored audio metadata records and returns cache status for each match.
+func (s *Service) Lookup(ctx context.Context, q MetadataQuery) (*LookupResult, error) {
+	ms, ok := s.store.(MetadataStore)
+	if !ok || ms == nil {
+		return nil, ErrMetadataDisabled
+	}
+	matches, err := ms.SearchMetadata(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return &LookupResult{Count: len(matches), Matches: matches}, nil
 }
 
 // Captions returns SRT and VTT for one source, reusing cached word timestamps.
@@ -424,19 +437,16 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 	if err != nil {
 		return nil, err
 	}
+	s.recordMetadata(ctx, resolved, req.Source, contentHash, 0, req.Podcast, req.Episode)
 	key := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 
-	var cache captions.WordCache
-	if wc, ok := s.store.(captions.WordCache); ok {
-		cache = wc
-	}
 	return captions.Export(ctx, captions.ExportRequest{
 		Path:           resolved.Path,
 		Key:            key,
 		Model:          model,
 		Language:       req.Language,
 		TranscriptMode: req.TranscriptMode,
-		Cache:          cache,
+		Cache:          s.wordCacheFor(contentHash),
 		From:           fileWords{svc: s},
 	})
 }
@@ -492,6 +502,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			if res.Model == "" {
 				res.Model = model
 			}
+			s.recordMetadata(ctx, resolved, req.Source, contentHash, res.DurationSeconds, req.Podcast, req.Episode)
 			s.log.Info("transcribe done",
 				"request_id", requestID,
 				"stage", "cache",
@@ -580,6 +591,9 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		}); perr != nil {
 			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_put", "err", perr)
 		}
+	}
+	if contentHash != "" {
+		s.recordMetadata(ctx, resolved, req.Source, contentHash, totalDur, req.Podcast, req.Episode)
 	}
 
 	s.log.Info("transcribe done",

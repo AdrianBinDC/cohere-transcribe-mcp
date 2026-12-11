@@ -31,10 +31,15 @@ type transcribeArgs struct {
 	Model          string `json:"model,omitempty" jsonschema:"upstream model id (default cohere-nano)"`
 	Language       string `json:"language,omitempty" jsonschema:"optional ISO language code or auto"`
 	TranscriptMode string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
+	Podcast        string `json:"podcast,omitempty" jsonschema:"optional show or podcast name stored for lookup and clip naming"`
+	Episode        string `json:"episode,omitempty" jsonschema:"optional episode title stored for lookup and clip naming"`
 }
 
 type clipArgs struct {
-	Source          string   `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Source          string   `json:"source,omitempty" jsonschema:"local file path or audio URL (redirects followed); omit when content_hash is set"`
+	ContentHash     string   `json:"content_hash,omitempty" jsonschema:"cached audio SHA-256 from lookup; re-retrieves stored URL or opens stored local path"`
+	Podcast         string   `json:"podcast,omitempty" jsonschema:"optional show or podcast name override for clip folder naming"`
+	Episode         string   `json:"episode,omitempty" jsonschema:"optional episode title override for clip folder naming"`
 	Query           string   `json:"query,omitempty" jsonschema:"topic or quote snippet to locate; omit when start_seconds and end_seconds are set"`
 	StartSeconds    *float64 `json:"start_seconds,omitempty" jsonschema:"explicit clip start in seconds"`
 	EndSeconds      *float64 `json:"end_seconds,omitempty" jsonschema:"explicit clip end in seconds"`
@@ -50,10 +55,21 @@ type clipArgs struct {
 
 type digestArgs struct {
 	Source          string `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Podcast         string `json:"podcast,omitempty" jsonschema:"optional show or podcast name stored for lookup"`
+	Episode         string `json:"episode,omitempty" jsonschema:"optional episode title stored for lookup"`
 	Model           string `json:"model,omitempty" jsonschema:"upstream ASR model id (default cohere-nano)"`
 	Language        string `json:"language,omitempty" jsonschema:"optional ISO language code or auto"`
 	TranscriptMode  string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
 	SummarizerModel string `json:"summarizer_model,omitempty" jsonschema:"optional local summarizer model id (default MCP_SUMMARIZER_MODEL or auto-detected)"`
+}
+
+type lookupArgs struct {
+	ContentHash string `json:"content_hash,omitempty" jsonschema:"exact audio SHA-256 content hash"`
+	Source      string `json:"source,omitempty" jsonschema:"exact stored source URL or local path"`
+	Podcast     string `json:"podcast,omitempty" jsonschema:"substring match against podcast name or slug"`
+	Episode     string `json:"episode,omitempty" jsonschema:"substring match against episode name or slug"`
+	Query       string `json:"query,omitempty" jsonschema:"free-text substring match across stored podcast, episode, tags, and source"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"maximum rows to return (default 20, max 100)"`
 }
 
 // New builds an HTTP server with /healthz and /mcp.
@@ -94,12 +110,16 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	}, s.handleCaptions)
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name:        "clip",
-		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, and the chosen times.",
+		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording by source or cached content_hash. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, and the chosen times.",
 	}, s.handleClip)
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name:        "digest",
 		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
 	}, s.handleDigest)
+	mcp.AddTool(mcpServer, &mcp.Tool{
+		Name:        "lookup",
+		Description: "Search cached audio metadata by podcast, episode, source, or content_hash. Returns stored source references and whether transcripts, word timestamps, digests, or clips are cached.",
+	}, s.handleLookup)
 
 	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
@@ -116,6 +136,9 @@ func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args cl
 	}
 	out, err := s.svc.Clip(ctx, transcribe.ClipRequest{
 		Source:          args.Source,
+		ContentHash:     args.ContentHash,
+		Podcast:         args.Podcast,
+		Episode:         args.Episode,
 		Model:           args.Model,
 		Language:        args.Language,
 		TranscriptMode:  args.TranscriptMode,
@@ -140,9 +163,32 @@ func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args cl
 	}, out, nil
 }
 
+func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args lookupArgs) (*mcp.CallToolResult, any, error) {
+	out, err := s.svc.Lookup(ctx, transcribe.MetadataQuery{
+		ContentHash: args.ContentHash,
+		Source:      args.Source,
+		Podcast:     args.Podcast,
+		Episode:     args.Episode,
+		Query:       args.Query,
+		Limit:       args.Limit,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+			IsError: true,
+		}, nil, nil
+	}
+	payload, _ := json.MarshalIndent(out, "", "  ")
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
+	}, out, nil
+}
+
 func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, any, error) {
 	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
 		Source:          args.Source,
+		Podcast:         args.Podcast,
+		Episode:         args.Episode,
 		Model:           args.Model,
 		Language:        args.Language,
 		TranscriptMode:  args.TranscriptMode,
@@ -166,6 +212,8 @@ func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, arg
 		Model:          args.Model,
 		Language:       args.Language,
 		TranscriptMode: args.TranscriptMode,
+		Podcast:        args.Podcast,
+		Episode:        args.Episode,
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
@@ -185,6 +233,8 @@ func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, a
 		Model:          args.Model,
 		Language:       args.Language,
 		TranscriptMode: args.TranscriptMode,
+		Podcast:        args.Podcast,
+		Episode:        args.Episode,
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
