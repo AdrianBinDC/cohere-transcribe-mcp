@@ -50,13 +50,37 @@ func (a *AudioStore) Path(key string) string {
 	return filepath.Join(a.Dir, key+".mp3")
 }
 
+// LookupPath returns path and expiry if that MP3 is present and fresh.
+// If the file is expired, it is deleted and LookupPath returns ok=false.
+func (a *AudioStore) LookupPath(path string) (string, time.Time, bool) {
+	if strings.TrimSpace(a.Dir) == "" || strings.TrimSpace(path) == "" {
+		return "", time.Time{}, false
+	}
+	absDir, err := filepath.Abs(a.Dir)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", time.Time{}, false
+	}
+	return a.lookupFile(absPath)
+}
+
 // Lookup returns the cached MP3 path and expiry if present and fresh.
 // If the file is expired, it is deleted and Lookup returns ok=false.
 func (a *AudioStore) Lookup(key string) (string, time.Time, bool) {
 	if strings.TrimSpace(a.Dir) == "" || strings.TrimSpace(key) == "" {
 		return "", time.Time{}, false
 	}
-	p := a.Path(key)
+	return a.lookupFile(a.Path(key))
+}
+
+func (a *AudioStore) lookupFile(p string) (string, time.Time, bool) {
 	info, err := os.Stat(p)
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return "", time.Time{}, false
@@ -77,13 +101,12 @@ func (a *AudioStore) ExpiresAt(path string) time.Time {
 	return a.now().Add(a.ttl())
 }
 
-// CleanupExpired deletes any MP3 files in Dir that have reached or passed TTL.
+// CleanupExpired deletes MP3 files in Dir and its subdirectories that have reached or passed TTL.
 func (a *AudioStore) CleanupExpired() (int, error) {
 	if strings.TrimSpace(a.Dir) == "" {
 		return 0, nil
 	}
-	entries, err := os.ReadDir(a.Dir)
-	if err != nil {
+	if _, err := os.Stat(a.Dir); err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
 		}
@@ -92,19 +115,36 @@ func (a *AudioStore) CleanupExpired() (int, error) {
 	now := a.now()
 	ttl := a.ttl()
 	removed := 0
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".mp3") {
-			continue
+	var dirs []string
+	err := filepath.WalkDir(a.Dir, func(path string, ent os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if ent.IsDir() {
+			if path != a.Dir {
+				dirs = append(dirs, path)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(ent.Name(), ".mp3") {
+			return nil
 		}
 		info, err := ent.Info()
 		if err != nil {
-			continue
+			return nil
 		}
 		if !now.Before(info.ModTime().Add(ttl)) {
-			if err := os.Remove(filepath.Join(a.Dir, ent.Name())); err == nil {
+			if err := os.Remove(path); err == nil {
 				removed++
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return removed, err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
 	}
 	return removed, nil
 }

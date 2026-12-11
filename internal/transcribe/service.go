@@ -363,6 +363,7 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	selector, _ := s.summarizer.(clip.Selector)
 	out, err := clip.Run(ctx, clip.Request{
 		Path:            resolved.Path,
+		SourceHint:      req.Source,
 		ContentHash:     contentHash,
 		TranscriptKey:   transcriptKey,
 		Model:           model,

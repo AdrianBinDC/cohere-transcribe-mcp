@@ -87,6 +87,7 @@ func (f *fakeSelector) VerifyClipRange(_ context.Context, _, _ string, _ []summa
 }
 
 type fakeMedia struct {
+	tags         media.Tags
 	origDuration float64
 	cutDuration  float64
 	silence      []media.Span
@@ -108,6 +109,10 @@ func (f *fakeMedia) DetectSilence(_ context.Context, _ string) ([]media.Span, er
 		return nil, f.silenceErr
 	}
 	return f.silence, nil
+}
+
+func (f *fakeMedia) ReadTags(context.Context, string) (media.Tags, error) {
+	return f.tags, nil
 }
 
 func (f *fakeMedia) CutMP3(_ context.Context, _ string, span media.Span, destPath string) error {
@@ -138,6 +143,107 @@ func sampleWords() []captions.Word {
 		{Word: "Battery", Start: 6.0, End: 6.5},
 		{Word: "costs", Start: 6.6, End: 7.0},
 		{Word: "fell.", Start: 7.1, End: 7.6},
+	}
+}
+
+func TestNameClipUsesPodcastEpisodeAndShortSlug(t *testing.T) {
+	ep := ResolveEpisodeNames(
+		media.Tags{Album: "Example Podcast", Title: "Episode 42"},
+		"https://example.com/episode-42.mp3",
+		"",
+		"",
+	)
+	got := NameClip(
+		ep.PodcastSlug,
+		ep.EpisodeSlug,
+		"There are two kinds of tools that stay useful.",
+		"",
+		12,
+		18,
+		"abcdef1234567890",
+	)
+	if got.Podcast != "example-podcast" || got.Episode != "episode-42" {
+		t.Fatalf("names=%#v", got)
+	}
+	if got.Filename != "example-podcast-episode-42-there-are-two-kinds-of-tools-abcdef12.mp3" {
+		t.Fatalf("filename=%q", got.Filename)
+	}
+	if got.RelativePath() != filepath.Join("example-podcast", "episode-42", got.Filename) {
+		t.Fatalf("path=%q", got.RelativePath())
+	}
+}
+
+func TestResolveEpisodeNamesPrecedenceAndUnicode(t *testing.T) {
+	// Caller hints win over container tags.
+	ep := ResolveEpisodeNames(
+		media.Tags{Album: "Tag Show", Title: "Tag Ep"},
+		"/tmp/file.mp3",
+		"Caller Show",
+		"Episode 99",
+	)
+	if ep.PodcastSlug != "caller-show" || ep.EpisodeSlug != "episode-99" {
+		t.Fatalf("hints=%#v", ep)
+	}
+
+	// AlbumArtist and Artist are used when Show and Album are empty.
+	ep2 := ResolveEpisodeNames(
+		media.Tags{AlbumArtist: "Tech Talks", Artist: "Fallback Host"},
+		"https://example.com/ep-10.mp3",
+		"",
+		"",
+	)
+	if ep2.PodcastSlug != "tech-talks" || ep2.EpisodeSlug != "ep-10" {
+		t.Fatalf("album_artist=%#v", ep2)
+	}
+
+	// Generic local parent dir ("tmp") is skipped; Unicode stays ASCII-safe.
+	ep3 := ResolveEpisodeNames(
+		media.Tags{Artist: "Café ☕ Show", Title: "Über Episode"},
+		"/tmp/audio.mp3",
+		"",
+		"",
+	)
+	if ep3.PodcastSlug != "caf-show" || ep3.EpisodeSlug != "ber-episode" {
+		t.Fatalf("unicode=%#v", ep3)
+	}
+}
+
+func TestQueryClipWritesNestedReadablePath(t *testing.T) {
+	audioDir := filepath.Join(t.TempDir(), "clips")
+	sel := &fakeSelector{
+		choice:  summarizer.ClipChoice{First: 1, Last: 1, Reason: "Match."},
+		verdict: summarizer.ClipVerdict{Match: true, First: 1, Last: 1, Reason: "Verified.", HasRange: true},
+	}
+	out, err := Run(context.Background(), Request{
+		Path:          "episode.wav",
+		SourceHint:    "https://example.com/show.mp3",
+		ContentHash:   "abc",
+		TranscriptKey: "words-1",
+		Query:         "Acme submitted a delayed report",
+		Words:         &memWords{words: map[string][]captions.Word{"words-1": sampleWords()}},
+		Clips:         &memClips{},
+		Audio:         digest.NewAudioStore(audioDir, 30*time.Minute),
+		Selector:      sel,
+		Media: &fakeMedia{
+			origDuration: 10,
+			cutDuration:  2.4,
+			tags:         media.Tags{Album: "Example Podcast", Title: "Episode 42"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(audioDir, out.AudioPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir := filepath.Join("example-podcast", "episode-42")
+	if filepath.Dir(rel) != wantDir {
+		t.Fatalf("rel=%q", rel)
+	}
+	base := filepath.Base(rel)
+	if !strings.HasPrefix(base, "example-podcast-episode-42-") || !strings.HasSuffix(base, ".mp3") {
+		t.Fatalf("base=%q", base)
 	}
 }
 

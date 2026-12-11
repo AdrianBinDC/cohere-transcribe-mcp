@@ -2,10 +2,12 @@ package source
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,8 +28,25 @@ func TestResolvePathJail(t *testing.T) {
 	}
 	got.Cleanup()
 
-	if _, err := Resolve(context.Background(), outside, Options{AudioRoot: root, MaxFileSizeMB: 1}); err == nil {
-		t.Fatal("expected jail escape error")
+	if _, err := Resolve(context.Background(), outside, Options{AudioRoot: root, MaxFileSizeMB: 1}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied, got %v", err)
+	}
+
+	missing := filepath.Join(root, "does-not-exist.mp3")
+	if _, err := Resolve(context.Background(), missing, Options{AudioRoot: root, MaxFileSizeMB: 1}); !errors.Is(err, ErrSourceNotFound) || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("expected ErrSourceNotFound naming path, got %v", err)
+	}
+}
+
+func TestDownloadUnavailableURLReturnsTypedError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	_, err := Resolve(context.Background(), srv.URL+"/gone.mp3", Options{MaxFileSizeMB: 1})
+	if !errors.Is(err, ErrSourceUnavailable) || !strings.Contains(err.Error(), "status=404") {
+		t.Fatalf("expected ErrSourceUnavailable with status=404, got %v", err)
 	}
 }
 

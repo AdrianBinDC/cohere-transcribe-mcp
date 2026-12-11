@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -47,6 +48,7 @@ type MediaOps interface {
 	Probe(ctx context.Context, path string) (*media.Probe, error)
 	DetectSilence(ctx context.Context, path string) ([]media.Span, error)
 	CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error
+	ReadTags(ctx context.Context, path string) (media.Tags, error)
 }
 
 type defaultMediaOps struct{}
@@ -61,6 +63,10 @@ func (defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.
 
 func (defaultMediaOps) CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error {
 	return media.CutMP3(ctx, srcPath, span, destPath)
+}
+
+func (defaultMediaOps) ReadTags(ctx context.Context, path string) (media.Tags, error) {
+	return media.ReadTags(ctx, path)
 }
 
 // CacheHits reports which cached artifacts were reused.
@@ -89,6 +95,11 @@ type Result struct {
 // Request bundles inputs and dependencies for one clip execution.
 type Request struct {
 	Path            string
+	SourceHint      string
+	PodcastSlug     string
+	EpisodeSlug     string
+	PodcastHint     string
+	EpisodeHint     string
 	ContentHash     string
 	TranscriptKey   string
 	Model           string
@@ -200,7 +211,21 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		selection = fmt.Sprintf("range:%.3f-%.3f", *req.StartSeconds, *req.EndSeconds)
 	}
 	clipKey := CacheKey(req.ContentHash, req.Model, req.Language, req.TranscriptMode, sumModel, selection, req.MaxDurationS, req.PadBeforeS, req.PadAfterS, req.SnapToSilence)
-	audioKey := "clip-" + clipKey
+	podcastSlug := strings.TrimSpace(req.PodcastSlug)
+	episodeSlug := strings.TrimSpace(req.EpisodeSlug)
+	if podcastSlug == "" || episodeSlug == "" {
+		tags := media.Tags{}
+		if read, err := ops.ReadTags(ctx, req.Path); err == nil {
+			tags = read
+		}
+		resolvedNames := ResolveEpisodeNames(tags, req.SourceHint, req.PodcastHint, req.EpisodeHint)
+		if podcastSlug == "" {
+			podcastSlug = resolvedNames.PodcastSlug
+		}
+		if episodeSlug == "" {
+			episodeSlug = resolvedNames.EpisodeSlug
+		}
+	}
 
 	var rec Record
 	var hits CacheHits
@@ -246,12 +271,14 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
-	audioPath, expiresAt, audioHit := req.Audio.Lookup(audioKey)
+	names := NameClip(podcastSlug, episodeSlug, rec.ClipText, query, rec.StartSeconds, rec.EndSeconds, clipKey)
+	dest := filepath.Join(req.Audio.Dir, names.RelativePath())
+	req.decision("audio_name", "podcast", names.Podcast, "episode", names.Episode, "filename", names.Filename)
+	audioPath, expiresAt, audioHit := req.Audio.LookupPath(dest)
 	if audioHit {
 		hits.Audio = true
 		req.decision("audio", "audio_cache", "hit", "audio_path", audioPath)
 	} else {
-		dest := req.Audio.Path(audioKey)
 		req.decision("audio", "audio_cache", "miss", "rebuild", hits.Clip, "start_seconds", rec.StartSeconds, "end_seconds", rec.EndSeconds)
 		if err := ops.CutMP3(ctx, req.Path, media.Span{Start: rec.StartSeconds, End: rec.EndSeconds}, dest); err != nil {
 			return nil, err
