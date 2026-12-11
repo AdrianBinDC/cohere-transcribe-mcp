@@ -170,7 +170,7 @@ func sourceStem(sourceHint string) string {
 	if sourceHint == "" {
 		return ""
 	}
-	base := sourceHint
+	var base string
 	if isHTTP(sourceHint) {
 		u, err := url.Parse(sourceHint)
 		if err != nil {

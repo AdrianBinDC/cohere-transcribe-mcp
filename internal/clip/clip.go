@@ -257,7 +257,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	if !hits.Clip {
 		var err error
 		if hasQuery {
-			rec, words, hits.Words, err = resolveQuery(ctx, req, ops, query, words, hits.Words, &origDur, sumModel)
+			rec, err = resolveQuery(ctx, req, ops, query, words, &origDur, sumModel)
 		} else {
 			rec, err = resolveRange(ctx, req, ops, words, origDur)
 		}
@@ -337,19 +337,19 @@ func resolveRange(ctx context.Context, req Request, ops MediaOps, words []captio
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: "explicit timestamps", Verified: false}, nil
 }
 
-func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, words []captions.Word, wordsHit bool, origDur *float64, sumModel string) (Record, []captions.Word, bool, error) {
+func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, words []captions.Word, origDur *float64, sumModel string) (Record, error) {
 	if len(words) == 0 {
 		if req.ASR == nil {
-			return Record{}, words, wordsHit, fmt.Errorf("clip: missing ASR source")
+			return Record{}, fmt.Errorf("clip: missing ASR source")
 		}
 		req.decision("words", "words_cache", "miss", "action", "transcribe_verbose")
 		verbose, err := req.ASR.TranscribeVerbose(ctx, req.Path, req.Model, req.Language, req.TranscriptMode)
 		if err != nil {
-			return Record{}, words, wordsHit, err
+			return Record{}, err
 		}
 		words = verbose.Words
 		if len(words) == 0 {
-			return Record{}, words, wordsHit, fmt.Errorf("clip: ASR returned no word timestamps")
+			return Record{}, fmt.Errorf("clip: ASR returned no word timestamps")
 		}
 		if req.Words != nil && req.TranscriptKey != "" {
 			_ = req.Words.PutWords(ctx, req.TranscriptKey, words)
@@ -369,7 +369,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 
 	sents := digest.BuildSentences(words)
 	if len(sents) == 0 {
-		return Record{}, words, wordsHit, fmt.Errorf("clip: no sentences available from word timestamps")
+		return Record{}, fmt.Errorf("clip: no sentences available from word timestamps")
 	}
 	req.decision("sentences", "sentence_count", len(sents), "word_count", len(words))
 
@@ -382,7 +382,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 
 	choice, err := req.Selector.ChooseClipRange(ctx, sumModel, query, sents, req.MaxDurationS, anchorFirst, anchorLast, hasAnchor)
 	if err != nil {
-		return Record{}, words, wordsHit, err
+		return Record{}, err
 	}
 	first := clampInt(choice.First, 0, len(sents)-1)
 	last := clampInt(choice.Last, 0, len(sents)-1)
@@ -398,11 +398,11 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 
 	verdict, err := req.Selector.VerifyClipRange(ctx, sumModel, query, window, first, last)
 	if err != nil {
-		return Record{}, words, wordsHit, err
+		return Record{}, err
 	}
 	if !verdict.Match {
 		req.decision("verify", "match", false, "reason", verdict.Reason, "first", first, "last", last)
-		return Record{}, words, wordsHit, fmt.Errorf("clip: candidate did not match the query")
+		return Record{}, fmt.Errorf("clip: candidate did not match the query")
 	}
 	if verdict.HasRange {
 		nf := clampInt(verdict.First, winFirst, winLast)
@@ -432,7 +432,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 		reason = strings.TrimSpace(choice.Reason)
 	}
 	req.decision("final", "first", first, "last", last, "start_seconds", start, "end_seconds", end, "reason", reason)
-	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: reason, Verified: true}, words, wordsHit, nil
+	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: reason, Verified: true}, nil
 }
 
 func snapAndPad(ctx context.Context, req Request, ops MediaOps, start, end, duration float64) (float64, float64) {
