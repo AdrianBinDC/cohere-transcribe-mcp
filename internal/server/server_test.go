@@ -72,7 +72,7 @@ func TestMCPRegistersDigestTool(t *testing.T) {
 	for _, tool := range resp.Result.Tools {
 		found[tool.Name] = true
 	}
-	for _, want := range []string{"transcribe", "captions", "digest"} {
+	for _, want := range []string{"transcribe", "captions", "digest", "clip", "lookup"} {
 		if !found[want] {
 			t.Fatalf("missing tool %q in %#v", want, resp.Result.Tools)
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
@@ -60,24 +61,64 @@ CREATE TABLE IF NOT EXISTS transcripts (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transcripts_created_at ON transcripts(created_at);
+CREATE INDEX IF NOT EXISTS idx_transcripts_content_hash ON transcripts(content_hash);
 CREATE TABLE IF NOT EXISTS word_timestamps (
 	cache_key TEXT PRIMARY KEY,
+	content_hash TEXT NOT NULL DEFAULT '',
 	words_json TEXT NOT NULL,
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_word_timestamps_created_at ON word_timestamps(created_at);
 CREATE TABLE IF NOT EXISTS digests (
 	cache_key TEXT PRIMARY KEY,
+	content_hash TEXT NOT NULL DEFAULT '',
 	full_summary TEXT NOT NULL DEFAULT '',
 	abbreviated_summary TEXT NOT NULL DEFAULT '',
 	keep_ranges_json TEXT NOT NULL DEFAULT '[]',
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);
+CREATE TABLE IF NOT EXISTS clips (
+	cache_key TEXT PRIMARY KEY,
+	content_hash TEXT NOT NULL DEFAULT '',
+	start_seconds REAL NOT NULL DEFAULT 0,
+	end_seconds REAL NOT NULL DEFAULT 0,
+	clip_text TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	verified INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at);
+CREATE TABLE IF NOT EXISTS audio_metadata (
+	content_hash TEXT PRIMARY KEY,
+	source_url TEXT NOT NULL DEFAULT '',
+	source_path TEXT NOT NULL DEFAULT '',
+	duration_seconds REAL NOT NULL DEFAULT 0,
+	title TEXT NOT NULL DEFAULT '',
+	album TEXT NOT NULL DEFAULT '',
+	show TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	album_artist TEXT NOT NULL DEFAULT '',
+	podcast_name TEXT NOT NULL DEFAULT '',
+	episode_name TEXT NOT NULL DEFAULT '',
+	podcast_slug TEXT NOT NULL DEFAULT '',
+	episode_slug TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audio_metadata_updated_at ON audio_metadata(updated_at);
+CREATE INDEX IF NOT EXISTS idx_audio_metadata_source_url ON audio_metadata(source_url);
+CREATE INDEX IF NOT EXISTS idx_audio_metadata_source_path ON audio_metadata(source_path);
+CREATE INDEX IF NOT EXISTS idx_audio_metadata_podcast_slug ON audio_metadata(podcast_slug);
+CREATE INDEX IF NOT EXISTS idx_audio_metadata_episode_slug ON audio_metadata(episode_slug);
 `
 	if _, err := sqlDB.Exec(schema); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("cache: schema: %w", err)
+	}
+	if err := migrateContentHashColumns(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: migrate: %w", err)
 	}
 	db := &DB{sql: sqlDB, ttl: ttl}
 	if err := db.PurgeExpired(context.Background()); err != nil {
@@ -85,6 +126,47 @@ CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);
 		return nil, fmt.Errorf("cache: purge: %w", err)
 	}
 	return db, nil
+}
+
+// migrateContentHashColumns idempotently adds content_hash + indexes to databases
+// created before audio_metadata lookup existed.
+func migrateContentHashColumns(sqlDB *sql.DB) error {
+	for _, table := range []string{"word_timestamps", "digests", "clips"} {
+		if err := ensureColumn(sqlDB, table, "content_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		idx := fmt.Sprintf("CREATE INDEX IF NOT EXISTS idx_%s_content_hash ON %s(content_hash)", table, table)
+		if _, err := sqlDB.Exec(idx); err != nil {
+			return fmt.Errorf("index %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
+func ensureColumn(sqlDB *sql.DB, table, col, decl string) error {
+	rows, err := sqlDB.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("pragma %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, col) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = sqlDB.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, decl))
+	return err
 }
 
 // Close releases the database handle.
@@ -113,6 +195,72 @@ func (db *DB) PurgeExpired(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cache: purge digests: %w", err)
 	}
+	_, err = db.sql.ExecContext(ctx, `DELETE FROM clips WHERE created_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge clips: %w", err)
+	}
+	_, err = db.sql.ExecContext(ctx, `DELETE FROM audio_metadata WHERE updated_at < ?`, cutoff)
+	if err != nil {
+		return fmt.Errorf("cache: purge metadata: %w", err)
+	}
+	return nil
+}
+
+// GetClip returns a cached clip record when present and fresh.
+func (db *DB) GetClip(ctx context.Context, key string) (clip.Record, bool, error) {
+	var rec clip.Record
+	var verified int
+	var createdAt int64
+	err := db.sql.QueryRowContext(ctx, `
+SELECT start_seconds, end_seconds, clip_text, reason, verified, created_at
+FROM clips WHERE cache_key = ?`, key).Scan(&rec.StartSeconds, &rec.EndSeconds, &rec.ClipText, &rec.Reason, &verified, &createdAt)
+	if err == sql.ErrNoRows {
+		return clip.Record{}, false, nil
+	}
+	if err != nil {
+		return clip.Record{}, false, fmt.Errorf("cache: get clip: %w", err)
+	}
+	if db.ttl > 0 && createdAt < time.Now().Add(-db.ttl).Unix() {
+		_, _ = db.sql.ExecContext(ctx, `DELETE FROM clips WHERE cache_key = ?`, key)
+		return clip.Record{}, false, nil
+	}
+	rec.Verified = verified != 0
+	if rec.EndSeconds <= rec.StartSeconds {
+		return clip.Record{}, false, nil
+	}
+	return rec, true, nil
+}
+
+// PutClip stores clip boundaries and text. Raw audio is never stored.
+func (db *DB) PutClip(ctx context.Context, key string, rec clip.Record) error {
+	return db.PutClipWithHash(ctx, key, "", rec)
+}
+
+// PutClipWithHash stores clip boundaries and links the row to contentHash.
+func (db *DB) PutClipWithHash(ctx context.Context, key, contentHash string, rec clip.Record) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("cache: put clip: empty key")
+	}
+	verified := 0
+	if rec.Verified {
+		verified = 1
+	}
+	_, err := db.sql.ExecContext(ctx, `
+INSERT INTO clips (cache_key, content_hash, start_seconds, end_seconds, clip_text, reason, verified, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	content_hash=CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE clips.content_hash END,
+	start_seconds=excluded.start_seconds,
+	end_seconds=excluded.end_seconds,
+	clip_text=excluded.clip_text,
+	reason=excluded.reason,
+	verified=excluded.verified,
+	created_at=excluded.created_at
+`, key, strings.TrimSpace(contentHash), rec.StartSeconds, rec.EndSeconds, rec.ClipText, rec.Reason, verified, time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("cache: put clip: %w", err)
+	}
+	_ = db.PurgeExpired(ctx)
 	return nil
 }
 
@@ -147,6 +295,11 @@ FROM digests WHERE cache_key = ?`, key).Scan(&rec.FullSummary, &rec.AbbreviatedS
 
 // PutDigest stores digest summaries and keep ranges as JSON. Raw audio is never stored.
 func (db *DB) PutDigest(ctx context.Context, key string, rec digest.Record) error {
+	return db.PutDigestWithHash(ctx, key, "", rec)
+}
+
+// PutDigestWithHash stores digest summaries and links the row to contentHash.
+func (db *DB) PutDigestWithHash(ctx context.Context, key, contentHash string, rec digest.Record) error {
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: put digest: empty key")
 	}
@@ -155,14 +308,15 @@ func (db *DB) PutDigest(ctx context.Context, key string, rec digest.Record) erro
 		return fmt.Errorf("cache: encode keep_ranges: %w", err)
 	}
 	_, err = db.sql.ExecContext(ctx, `
-INSERT INTO digests (cache_key, full_summary, abbreviated_summary, keep_ranges_json, created_at)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO digests (cache_key, content_hash, full_summary, abbreviated_summary, keep_ranges_json, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(cache_key) DO UPDATE SET
+	content_hash=CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE digests.content_hash END,
 	full_summary=excluded.full_summary,
 	abbreviated_summary=excluded.abbreviated_summary,
 	keep_ranges_json=excluded.keep_ranges_json,
 	created_at=excluded.created_at
-`, key, rec.FullSummary, rec.AbbreviatedSummary, string(rangesRaw), time.Now().Unix())
+`, key, strings.TrimSpace(contentHash), rec.FullSummary, rec.AbbreviatedSummary, string(rangesRaw), time.Now().Unix())
 	if err != nil {
 		return fmt.Errorf("cache: put digest: %w", err)
 	}
@@ -197,6 +351,11 @@ func (db *DB) GetWords(ctx context.Context, key string) ([]captions.Word, bool, 
 
 // PutWords stores word timestamps as JSON. Audio bytes are not stored.
 func (db *DB) PutWords(ctx context.Context, key string, words []captions.Word) error {
+	return db.PutWordsWithHash(ctx, key, "", words)
+}
+
+// PutWordsWithHash stores word timestamps and links the row to contentHash.
+func (db *DB) PutWordsWithHash(ctx context.Context, key, contentHash string, words []captions.Word) error {
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: put words: empty key")
 	}
@@ -205,12 +364,13 @@ func (db *DB) PutWords(ctx context.Context, key string, words []captions.Word) e
 		return fmt.Errorf("cache: encode words: %w", err)
 	}
 	_, err = db.sql.ExecContext(ctx, `
-INSERT INTO word_timestamps (cache_key, words_json, created_at)
-VALUES (?, ?, ?)
+INSERT INTO word_timestamps (cache_key, content_hash, words_json, created_at)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(cache_key) DO UPDATE SET
+	content_hash=CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE word_timestamps.content_hash END,
 	words_json=excluded.words_json,
 	created_at=excluded.created_at
-`, key, string(raw), time.Now().Unix())
+`, key, strings.TrimSpace(contentHash), string(raw), time.Now().Unix())
 	if err != nil {
 		return fmt.Errorf("cache: put words: %w", err)
 	}

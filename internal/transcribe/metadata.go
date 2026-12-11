@@ -1,0 +1,322 @@
+package transcribe
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/source"
+)
+
+// Sentinel errors for metadata lookup and content_hash re-retrieval.
+var (
+	ErrMetadataNotFound = errors.New("no cached metadata found for content_hash")
+	ErrContentChanged   = errors.New("re-retrieved audio bytes differ from cached content_hash")
+	ErrMetadataDisabled = errors.New("metadata lookup requires SQLite cache to be enabled")
+)
+
+// AudioMetadata stores extracted container tags, resolved podcast/episode names,
+// and reusable source references keyed by audio SHA-256 content hash.
+// Raw audio bytes are never stored.
+type AudioMetadata struct {
+	ContentHash     string  `json:"content_hash"`
+	SourceURL       string  `json:"source_url,omitempty"`
+	SourcePath      string  `json:"source_path,omitempty"`
+	DurationSeconds float64 `json:"duration_seconds"`
+	Title           string  `json:"title,omitempty"`
+	Album           string  `json:"album,omitempty"`
+	Show            string  `json:"show,omitempty"`
+	Artist          string  `json:"artist,omitempty"`
+	AlbumArtist     string  `json:"album_artist,omitempty"`
+	PodcastName     string  `json:"podcast_name"`
+	EpisodeName     string  `json:"episode_name"`
+	PodcastSlug     string  `json:"podcast_slug"`
+	EpisodeSlug     string  `json:"episode_slug"`
+	CreatedAt       int64   `json:"created_at,omitempty"`
+	UpdatedAt       int64   `json:"updated_at,omitempty"`
+}
+
+// MetadataQuery filters cached audio metadata records.
+type MetadataQuery struct {
+	ContentHash string
+	Source      string
+	Podcast     string
+	Episode     string
+	Query       string
+	Limit       int
+}
+
+// MetadataMatch is one lookup result combining stored metadata with cache status.
+type MetadataMatch struct {
+	AudioMetadata
+	HasTranscript bool `json:"has_transcript"`
+	HasWords      bool `json:"has_words"`
+	HasDigest     bool `json:"has_digest"`
+	ClipCount     int  `json:"clip_count"`
+}
+
+// LookupResult is returned by the lookup MCP tool.
+type LookupResult struct {
+	Count   int             `json:"count"`
+	Matches []MetadataMatch `json:"matches"`
+}
+
+// MetadataStore persists and searches audio metadata records.
+type MetadataStore interface {
+	GetMetadata(ctx context.Context, contentHash string) (AudioMetadata, bool, error)
+	UpsertMetadata(ctx context.Context, m AudioMetadata) error
+	SearchMetadata(ctx context.Context, q MetadataQuery) ([]MetadataMatch, error)
+}
+
+// WordsHashStore is an optional extension of captions.WordCache that records content_hash.
+type WordsHashStore interface {
+	captions.WordCache
+	PutWordsWithHash(ctx context.Context, key, contentHash string, words []captions.Word) error
+}
+
+// DigestHashStore is an optional extension of digest.Store that records content_hash.
+type DigestHashStore interface {
+	digest.Store
+	PutDigestWithHash(ctx context.Context, key, contentHash string, rec digest.Record) error
+}
+
+// ClipHashStore is an optional extension of clip.Store that records content_hash.
+type ClipHashStore interface {
+	clip.Store
+	PutClipWithHash(ctx context.Context, key, contentHash string, rec clip.Record) error
+}
+
+type wordsHashAdapter struct {
+	store       WordsHashStore
+	contentHash string
+}
+
+func (a wordsHashAdapter) GetWords(ctx context.Context, key string) ([]captions.Word, bool, error) {
+	return a.store.GetWords(ctx, key)
+}
+
+func (a wordsHashAdapter) PutWords(ctx context.Context, key string, words []captions.Word) error {
+	return a.store.PutWordsWithHash(ctx, key, a.contentHash, words)
+}
+
+type digestHashAdapter struct {
+	store       DigestHashStore
+	contentHash string
+}
+
+func (a digestHashAdapter) GetDigest(ctx context.Context, key string) (digest.Record, bool, error) {
+	return a.store.GetDigest(ctx, key)
+}
+
+func (a digestHashAdapter) PutDigest(ctx context.Context, key string, rec digest.Record) error {
+	return a.store.PutDigestWithHash(ctx, key, a.contentHash, rec)
+}
+
+type clipHashAdapter struct {
+	store       ClipHashStore
+	contentHash string
+}
+
+func (a clipHashAdapter) GetClip(ctx context.Context, key string) (clip.Record, bool, error) {
+	return a.store.GetClip(ctx, key)
+}
+
+func (a clipHashAdapter) PutClip(ctx context.Context, key string, rec clip.Record) error {
+	return a.store.PutClipWithHash(ctx, key, a.contentHash, rec)
+}
+
+func (s *Service) wordCacheFor(contentHash string) captions.WordCache {
+	if wh, ok := s.store.(WordsHashStore); ok && contentHash != "" {
+		return wordsHashAdapter{store: wh, contentHash: contentHash}
+	}
+	if wc, ok := s.store.(captions.WordCache); ok {
+		return wc
+	}
+	return nil
+}
+
+func (s *Service) digestStoreFor(contentHash string) digest.Store {
+	if dh, ok := s.store.(DigestHashStore); ok && contentHash != "" {
+		return digestHashAdapter{store: dh, contentHash: contentHash}
+	}
+	if ds, ok := s.store.(digest.Store); ok {
+		return ds
+	}
+	return nil
+}
+
+func (s *Service) clipStoreFor(contentHash string) clip.Store {
+	if ch, ok := s.store.(ClipHashStore); ok && contentHash != "" {
+		return clipHashAdapter{store: ch, contentHash: contentHash}
+	}
+	if cs, ok := s.store.(clip.Store); ok {
+		return cs
+	}
+	return nil
+}
+
+// recordMetadata extracts container tags once per content hash, resolves display names
+// and slugs, and upserts the record into SQLite. Never fails the parent audio call.
+func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved, rawSource, contentHash string, durationS float64, podcastHint, episodeHint string) AudioMetadata {
+	if resolved == nil || contentHash == "" {
+		return AudioMetadata{}
+	}
+	ms, hasStore := s.store.(MetadataStore)
+
+	var existing AudioMetadata
+	var found bool
+	if hasStore && ms != nil {
+		if got, ok, err := ms.GetMetadata(ctx, contentHash); err == nil && ok {
+			existing = got
+			found = true
+		}
+	}
+
+	tags := media.Tags{
+		Title:       existing.Title,
+		Album:       existing.Album,
+		Show:        existing.Show,
+		Artist:      existing.Artist,
+		AlbumArtist: existing.AlbumArtist,
+	}
+	if !found || tags.Empty() {
+		if read, err := s.readTags(ctx, resolved.Path); err == nil {
+			tags = read
+		}
+	}
+
+	ep := clip.ResolveEpisodeNames(tags, rawSource, podcastHint, episodeHint)
+	meta := AudioMetadata{
+		ContentHash:     contentHash,
+		DurationSeconds: durationS,
+		Title:           tags.Title,
+		Album:           tags.Album,
+		Show:            tags.Show,
+		Artist:          tags.Artist,
+		AlbumArtist:     tags.AlbumArtist,
+		PodcastName:     ep.PodcastName,
+		EpisodeName:     ep.EpisodeName,
+		PodcastSlug:     ep.PodcastSlug,
+		EpisodeSlug:     ep.EpisodeSlug,
+	}
+	switch resolved.SourceKind {
+	case "url":
+		meta.SourceURL = strings.TrimSpace(rawSource)
+	case "path":
+		meta.SourcePath = resolved.Path
+	}
+
+	if hasStore && ms != nil {
+		if err := ms.UpsertMetadata(ctx, meta); err != nil {
+			s.log.Warn("metadata upsert failed", "content_hash", shortHash(contentHash), "err", err)
+		} else if merged, ok, err := ms.GetMetadata(ctx, contentHash); err == nil && ok {
+			return merged
+		}
+	}
+	return meta
+}
+
+func (s *Service) readTags(ctx context.Context, path string) (media.Tags, error) {
+	if s.clipMediaOps != nil {
+		return s.clipMediaOps.ReadTags(ctx, path)
+	}
+	return media.ReadTags(ctx, path)
+}
+
+func (s *Service) resolveClipSource(ctx context.Context, req ClipRequest, requestID string) (*source.Resolved, string, string, AudioMetadata, error) {
+	rawSource := strings.TrimSpace(req.Source)
+	wantHash := strings.TrimSpace(req.ContentHash)
+	if rawSource != "" && wantHash != "" {
+		return nil, "", "", AudioMetadata{}, fmt.Errorf("clip: provide either source or content_hash, not both")
+	}
+	if rawSource == "" && wantHash == "" {
+		return nil, "", "", AudioMetadata{}, fmt.Errorf("clip: provide source or content_hash")
+	}
+
+	opt := source.Options{
+		AudioRoot:     s.cfg.AudioRoot,
+		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+	}
+	if rawSource != "" {
+		resolved, err := source.Resolve(ctx, rawSource, opt)
+		if err != nil {
+			return nil, "", "", AudioMetadata{}, err
+		}
+		contentHash, err := hashFile(resolved.Path)
+		if err != nil {
+			resolved.Cleanup()
+			return nil, "", "", AudioMetadata{}, err
+		}
+		meta := s.recordMetadata(ctx, resolved, rawSource, contentHash, 0, req.Podcast, req.Episode)
+		return resolved, rawSource, contentHash, meta, nil
+	}
+
+	ms, ok := s.store.(MetadataStore)
+	if !ok || ms == nil {
+		return nil, "", "", AudioMetadata{}, ErrMetadataDisabled
+	}
+	meta, found, err := ms.GetMetadata(ctx, wantHash)
+	if err != nil {
+		return nil, "", "", AudioMetadata{}, err
+	}
+	if !found {
+		return nil, "", "", AudioMetadata{}, fmt.Errorf("%w: %s", ErrMetadataNotFound, wantHash)
+	}
+
+	chosen, kind, err := pickStoredSource(meta)
+	if err != nil {
+		return nil, "", "", AudioMetadata{}, err
+	}
+	if kind == "url" {
+		s.log.Info("clip decision", "request_id", requestID, "stage", "retrieve", "kind", "url", "content_hash", shortHash(wantHash))
+	}
+	resolved, err := source.Resolve(ctx, chosen, opt)
+	if err != nil {
+		return nil, "", "", AudioMetadata{}, err
+	}
+	actualHash, err := hashFile(resolved.Path)
+	if err != nil {
+		resolved.Cleanup()
+		return nil, "", "", AudioMetadata{}, err
+	}
+	// DAI guard: never slice cached timestamps against audio whose bytes changed.
+	if actualHash != meta.ContentHash {
+		resolved.Cleanup()
+		return nil, "", "", AudioMetadata{}, fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, shortHash(meta.ContentHash), shortHash(actualHash))
+	}
+	if strings.TrimSpace(req.Podcast) != "" || strings.TrimSpace(req.Episode) != "" {
+		meta = s.recordMetadata(ctx, resolved, chosen, meta.ContentHash, meta.DurationSeconds, req.Podcast, req.Episode)
+	}
+	return resolved, chosen, meta.ContentHash, meta, nil
+}
+
+func pickStoredSource(meta AudioMetadata) (string, string, error) {
+	if meta.SourcePath != "" {
+		if _, err := os.Stat(meta.SourcePath); err == nil {
+			return meta.SourcePath, "path", nil
+		}
+		// Local file is gone; fall back to stored URL if one exists, otherwise
+		// let source.Resolve report ErrSourceNotFound with the missing path.
+		if meta.SourceURL != "" {
+			return meta.SourceURL, "url", nil
+		}
+		return meta.SourcePath, "path", nil
+	}
+	if meta.SourceURL != "" {
+		return meta.SourceURL, "url", nil
+	}
+	return "", "", fmt.Errorf("%w: no stored source for %s", source.ErrSourceNotFound, meta.ContentHash)
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}

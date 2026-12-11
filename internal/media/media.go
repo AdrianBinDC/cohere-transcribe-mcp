@@ -20,6 +20,20 @@ type Probe struct {
 	SizeBytes int64
 }
 
+// Tags holds podcast naming metadata read from the audio container.
+type Tags struct {
+	Title       string
+	Album       string
+	Artist      string
+	AlbumArtist string
+	Show        string
+}
+
+// Empty reports whether no naming tags were found in the container.
+func (t Tags) Empty() bool {
+	return t.Title == "" && t.Album == "" && t.Artist == "" && t.AlbumArtist == "" && t.Show == ""
+}
+
 // ProbeFile runs ffprobe -show_format.
 func ProbeFile(ctx context.Context, path string) (*Probe, error) {
 	cmd := exec.CommandContext(ctx, "ffprobe",
@@ -49,6 +63,49 @@ func ProbeFile(ctx context.Context, path string) (*Probe, error) {
 		}
 	}
 	return &Probe{DurationS: dur, SizeBytes: size}, nil
+}
+
+// ReadTags returns format tags such as title, album, artist, album_artist, and show.
+// Missing tags are empty.
+func ReadTags(ctx context.Context, path string) (Tags, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-show_entries", "format_tags",
+		"-of", "json",
+		path,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return Tags{}, fmt.Errorf("tags: ffprobe: %w", stderrOr(err))
+	}
+	var parsed struct {
+		Format struct {
+			Tags map[string]string `json:"tags"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return Tags{}, fmt.Errorf("tags: decode: %w", err)
+	}
+	tags := map[string]string{}
+	for k, v := range parsed.Format.Tags {
+		tags[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	return Tags{
+		Title:       tags["title"],
+		Album:       tags["album"],
+		Artist:      tags["artist"],
+		AlbumArtist: firstNonEmpty(tags["album_artist"], tags["album-artist"], tags["albumartist"]),
+		Show:        tags["show"],
+	}, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // NeedsSplit reports whether duration or size exceeds configured caps.

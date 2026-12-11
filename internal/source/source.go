@@ -3,6 +3,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,13 @@ import (
 )
 
 const maxRedirects = 10
+
+// Sentinel errors classify audio resolution failures for callers and logs.
+var (
+	ErrSourceNotFound    = errors.New("local audio file not found")
+	ErrPathDenied        = errors.New("local audio path outside MCP_AUDIO_ROOT")
+	ErrSourceUnavailable = errors.New("source URL could not be retrieved")
+)
 
 // Resolved is a local file ready for upload (may be a temp file).
 type Resolved struct {
@@ -63,12 +71,15 @@ func resolvePath(source string, opt Options) (*Resolved, error) {
 		}
 		rel, err := filepath.Rel(root, abs)
 		if err != nil || strings.HasPrefix(rel, "..") {
-			return nil, fmt.Errorf("path: %s escapes AUDIO_ROOT", abs)
+			return nil, fmt.Errorf("%w: %s", ErrPathDenied, abs)
 		}
 	}
 	st, err := os.Stat(abs)
 	if err != nil {
-		return nil, fmt.Errorf("path: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", ErrSourceNotFound, abs)
+		}
+		return nil, fmt.Errorf("path: %s: %w", abs, err)
 	}
 	if st.IsDir() {
 		return nil, fmt.Errorf("path: %s is a directory", abs)
@@ -110,13 +121,13 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 	resp, err := client.Do(req)
 	if err != nil {
 		host := hostOf(raw)
-		return nil, fmt.Errorf("download: %s: %w", host, err)
+		return nil, fmt.Errorf("%w (host=%s): %w", ErrSourceUnavailable, host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	finalHost := resp.Request.URL.Host
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("download: host=%s status=%d", finalHost, resp.StatusCode)
+		return nil, fmt.Errorf("%w (host=%s status=%d)", ErrSourceUnavailable, finalHost, resp.StatusCode)
 	}
 
 	maxBytes := opt.MaxFileSizeMB * 1024 * 1024
