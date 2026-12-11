@@ -23,7 +23,8 @@ Default ASR profile is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./sc
 | `transcribe` | Raw transcript text + duration | Standard `/v1/audio/transcriptions` | **Never** | Reads/writes `transcripts` (30d) |
 | `captions` | SRT and WebVTT text | `verbose_json` + word timestamps | **Never** | Reads/writes `word_timestamps` (30d) |
 | `digest` | Full summary, abbreviated summary, short-lived MP3 | Reuses `transcripts` & `word_timestamps`; `verbose_json` on miss | **Only when `digest` is called and missing from cache** (thinking off) | Reads/writes `digests` (30d) + MP3 file (30m) |
-| `clip` | One speech clip as a short-lived MP3 | Reuses `word_timestamps`; `verbose_json` on a query miss | **Only for `query` clips** (choose, then verify; thinking off) | Reads/writes `clips` (30d) + MP3 file (30m) |
+| `clip` | One speech clip as a short-lived MP3 | Reuses `word_timestamps`; `verbose_json` on a query miss | **Only for `query` clips** (choose, then verify; thinking off) | Reads/writes `clips` (30d) + `audio_metadata` (30d) + MP3 file (30m) |
+| `lookup` | Search processed episodes by name, source, or hash | **Never** | **Never** | Reads `audio_metadata` + cache status across tables |
 
 Keep these invariants intact when changing code:
 
@@ -42,12 +43,14 @@ All cache keys hash the resolved audio file's SHA-256 plus every setting that ch
   - `transcripts` — transcript text + duration/metadata
   - `word_timestamps` — word-level timing JSON
   - `digests` — `full_summary`, `abbreviated_summary`, `keep_ranges_json`
-  - `clips` — `start_seconds`, `end_seconds`, `clip_text`, `reason`, `verified`
+  - `clips` — `start_seconds`, `end_seconds`, `clip_text`, `reason`, `verified`, `content_hash`
+  - `audio_metadata` — `content_hash`, `source_url`, `source_path`, container tags, resolved podcast/episode names and ASCII slugs (`updated_at` sliding 30d TTL)
   - **Never store raw audio bytes in SQLite.**
 - **30-minute short-lived MP3 cache** (`MCP_DIGEST_AUDIO_DIR`, `MCP_DIGEST_AUDIO_TTL_MINUTES=30`):
   - Returned as a file path (`audio_path`), never base64.
   - Expired MP3s are deleted on demand and by a periodic 1-minute background sweeper.
   - **Audio-only rebuild rule:** if an MP3 expires while `keep_ranges` are still cached (< 30 days), rebuild **only** the MP3 from the cached keep ranges — do not re-transcribe, re-time, or re-summarize.
+  - Clip MP3s are written under `MCP_DIGEST_AUDIO_DIR/<podcast>/<episode>/` with a filename of podcast, episode, and a short clip slug. The caller copies `audio_path` if the clip must be kept past the 30-minute TTL.
   - Docker Compose bind-mounts `MCP_DIGEST_AUDIO_DIR` at the same path on host and container (`./scripts/ctm up` creates it first so UID 1000 owns it).
 
 ---
@@ -72,16 +75,16 @@ flowchart LR
 |---|---|
 | `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
 | `internal/config` | Environment loading and validation (`COHERE_*`, `MCP_*`) |
-| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`, `clip`) + MP3 expiry sweeper |
+| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`, `clip`, `lookup`) + MP3 expiry sweeper |
 | `internal/source` | Local path confinement (`MCP_AUDIO_ROOT`) + URL download with redirect cap and consistent `User-Agent` |
 | `internal/cohere` | Multipart client for `/v1/audio/transcriptions` (plain and `verbose_json` word timestamps) |
 | `internal/media` | `ffprobe` probing, `ffmpeg` oversized split, `silencedetect` parsing, silence-edge snapping with word-time fallback, span merge, and MP3 cut/concat |
 | `internal/captions` | Word grouping, split-chunk offset joining, SRT/WebVTT formatting, and caption lint |
 | `internal/summarizer` | Small OpenAI-compatible `/v1/chat/completions` client (thinking disabled) + `/v1/models` auto-detection |
 | `internal/digest` | Digest orchestration, sentence grouping, keep-range resolution, and 30-minute `AudioStore` |
-| `internal/clip` | Clip selection, verification, silence snap, and 30-minute MP3 files named `clip-<key>.mp3` |
-| `internal/transcribe` | Pipeline orchestration, `MCP_MAX_IN_FLIGHT` semaphore, `Store` port, and `Run` / `Captions` / `Digest` / `Clip` entrypoints |
-| `internal/cache` | Pure-Go SQLite adapter (`modernc.org/sqlite`, WAL, TTL purge) implementing transcript, word, digest, and clip stores |
+| `internal/clip` | Clip selection, verification, silence snap, and 30-minute MP3 files under `<podcast>/<episode>/` |
+| `internal/transcribe` | Pipeline orchestration, `MCP_MAX_IN_FLIGHT` semaphore, `Store`/`MetadataStore` ports, and `Run` / `Captions` / `Digest` / `Clip` / `Lookup` entrypoints |
+| `internal/cache` | Pure-Go SQLite adapter (`modernc.org/sqlite`, WAL, TTL purge) implementing transcript, word, digest, clip, and audio metadata stores |
 | `scripts/ctm` | Compose launcher (`up [nano\|full]`, `down`, `logs`, `status`, `pull`) |
 
 ---
