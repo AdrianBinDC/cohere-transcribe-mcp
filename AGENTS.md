@@ -14,6 +14,13 @@ Default ASR profile is **Cohere Transcribe 2.0 Nano** (`cohere-nano`). Use `./sc
 4. Verify readiness: `curl -fsS http://127.0.0.1:8084/healthz`
 5. Point your MCP client (e.g. Hermes) at **`http://127.0.0.1:8084/mcp`**.
 
+By default the MCP HTTP port is **loopback-only** (MCP streamable HTTP spec). Compose publishes `127.0.0.1:8084` on the host while the container keeps `MCP_LISTEN=:8084`. Running the binary on the host defaults to `MCP_LISTEN=127.0.0.1:8084`.
+
+**Opt-in for trusted LANs (not recommended for untrusted networks):**
+
+- Bare metal / `go run`: `MCP_LISTEN=0.0.0.0:8084` (or `:8084`) before start.
+- Compose: change `mcp.ports` to `"8084:8084"` so Docker publishes on all host interfaces.
+
 ---
 
 ## Tool contracts
@@ -95,7 +102,7 @@ flowchart LR
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_LISTEN` | `:8084` | HTTP listen address |
+| `MCP_LISTEN` | `127.0.0.1:8084` | HTTP listen address (`:8084` / `0.0.0.0:8084` only on trusted networks; Compose sets `:8084` inside the container) |
 | `COHERE_BASE_URL` | `http://127.0.0.1:8011` | Upstream vLLM (Compose: `http://asr:8000`) |
 | `COHERE_MODEL` | `cohere-nano` | Default ASR model id |
 | `MCP_AUDIO_ROOT` | empty | Optional path jail for local files |

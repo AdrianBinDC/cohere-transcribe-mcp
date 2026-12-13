@@ -9,7 +9,8 @@ services:
     image: cohere-transcribe-mcp:local
     restart: unless-stopped
     ports:
-      - "8084:8084"
+      # Loopback-only on the host. For all interfaces, publish as "8084:8084" instead.
+      - "127.0.0.1:8084:8084"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
