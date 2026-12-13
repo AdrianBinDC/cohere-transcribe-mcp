@@ -195,9 +195,13 @@ func TestMCPDiscoverSkillsExtension(t *testing.T) {
 	}
 	var resp struct {
 		Result struct {
+			TTLMs        int    `json:"ttlMs"`
+			CacheScope   string `json:"cacheScope"`
 			Capabilities struct {
 				Resources  map[string]any `json:"resources"`
 				Extensions map[string]any `json:"extensions"`
+				Tools      map[string]any `json:"tools"`
+				Logging    any            `json:"logging"`
 			} `json:"capabilities"`
 			Meta map[string]any `json:"_meta"`
 		} `json:"result"`
@@ -205,15 +209,70 @@ func TestMCPDiscoverSkillsExtension(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("json: %v body=%s", err, rr.Body.String())
 	}
+	if resp.Result.TTLMs <= 0 {
+		t.Fatalf("discover ttlMs=%d want > 0 body=%s", resp.Result.TTLMs, rr.Body.String())
+	}
+	if resp.Result.CacheScope != "public" {
+		t.Fatalf("discover cacheScope=%q want public", resp.Result.CacheScope)
+	}
 	if resp.Result.Capabilities.Resources == nil {
 		t.Fatalf("missing resources capability: %s", rr.Body.String())
 	}
 	if _, ok := resp.Result.Capabilities.Extensions["io.modelcontextprotocol/skills"]; !ok {
 		t.Fatalf("missing skills extension: %s", rr.Body.String())
 	}
+	if resp.Result.Capabilities.Logging != nil {
+		t.Fatalf("logging capability should be absent: %#v", resp.Result.Capabilities.Logging)
+	}
+	if lc, _ := resp.Result.Capabilities.Tools["listChanged"].(bool); lc {
+		t.Fatalf("tools.listChanged=%v want false body=%s", resp.Result.Capabilities.Tools["listChanged"], rr.Body.String())
+	}
 	info, _ := resp.Result.Meta["io.modelcontextprotocol/serverInfo"].(map[string]any)
 	if title, _ := info["title"].(string); title != "Cohere Transcribe MCP" {
 		t.Fatalf("serverInfo.title=%v body=%s", info["title"], rr.Body.String())
+	}
+}
+
+func TestMCPToolsListCacheable(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
+	rpc, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+		"params":  mcpMetaParams(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := postMCP(t, s.Handler(), rpc, "tools/list", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Result struct {
+			TTLMs      int    `json:"ttlMs"`
+			CacheScope string `json:"cacheScope"`
+			Tools      []any  `json:"tools"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("json: %v body=%s", err, rr.Body.String())
+	}
+	if resp.Error != nil {
+		t.Fatalf("error: %+v body=%s", resp.Error, rr.Body.String())
+	}
+	if resp.Result.TTLMs <= 0 {
+		t.Fatalf("tools/list ttlMs=%d want > 0 body=%s", resp.Result.TTLMs, rr.Body.String())
+	}
+	if resp.Result.CacheScope != "public" {
+		t.Fatalf("tools/list cacheScope=%q want public", resp.Result.CacheScope)
+	}
+	if len(resp.Result.Tools) == 0 {
+		t.Fatalf("tools/list returned no tools: %s", rr.Body.String())
 	}
 }
 
