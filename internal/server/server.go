@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cache"
@@ -16,6 +17,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/skills"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 )
 
@@ -103,10 +105,14 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
+	caps := &mcp.ServerCapabilities{}
+	caps.AddExtension(skills.ExtensionID, map[string]any{})
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "cohere-transcribe-mcp",
+		Title:   "Cohere Transcribe MCP",
 		Version: "0.1.0",
-	}, nil)
+	}, &mcp.ServerOptions{Capabilities: caps})
+	registerSkills(mcpServer)
 	// readOnly: SQLite cache only; openWorld: fetches URL/path audio; idempotent when cache keys match.
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Title:       "Transcribe audio",
@@ -285,6 +291,90 @@ func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, a
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
 	}, out, nil
+}
+
+type listSkillsParams struct {
+	mcp.ParamsBase
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type getSkillParams struct {
+	mcp.ParamsBase
+	URI string `json:"uri"`
+}
+
+type listSkillsResult struct {
+	mcp.ResultBase
+	ResultType string         `json:"resultType"`
+	Skills     []skills.Entry `json:"skills"`
+	TTLMs      int            `json:"ttlMs"`
+	CacheScope string         `json:"cacheScope"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+}
+
+type getSkillResult struct {
+	mcp.ResultBase
+	ResultType string       `json:"resultType"`
+	Skill      skills.Entry `json:"skill"`
+	TTLMs      int          `json:"ttlMs"`
+	CacheScope string       `json:"cacheScope"`
+}
+
+func registerSkills(mcpServer *mcp.Server) {
+	for _, f := range skills.AllFiles() {
+		file := f
+		mcpServer.AddResource(&mcp.Resource{
+			URI:         file.URI,
+			Name:        skills.SkillName,
+			Title:       "Cohere Transcribe skill",
+			Description: "Workflow guidance for cohere-transcribe MCP tools.",
+			MIMEType:    file.MIMEType,
+			Size:        int64(file.Size),
+		}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			got, ok := skills.Read(req.Params.URI)
+			if !ok {
+				return nil, mcp.ResourceNotFoundError(req.Params.URI)
+			}
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{{
+					URI:      got.URI,
+					MIMEType: got.MIMEType,
+					Text:     string(got.Bytes),
+				}},
+				Cacheable: mcp.Cacheable{TTLMs: skills.CacheTTLMs, CacheScope: "public"},
+			}, nil
+		})
+	}
+
+	if err := mcp.AddReceivingCustomMethod(mcpServer, "skills/list",
+		func(_ context.Context, _ *mcp.ServerSession, _ *listSkillsParams) (*listSkillsResult, error) {
+			return &listSkillsResult{
+				ResultType: "complete",
+				Skills:     skills.List(),
+				TTLMs:      skills.CacheTTLMs,
+				CacheScope: "public",
+			}, nil
+		}); err != nil {
+		panic(fmt.Sprintf("register skills/list: %v", err))
+	}
+	if err := mcp.AddReceivingCustomMethod(mcpServer, "skills/get",
+		func(_ context.Context, _ *mcp.ServerSession, params *getSkillParams) (*getSkillResult, error) {
+			entry, ok := skills.Get(params.URI)
+			if !ok {
+				return nil, &jsonrpc.Error{
+					Code:    jsonrpc.CodeInvalidParams,
+					Message: fmt.Sprintf("unknown skill uri %q", params.URI),
+				}
+			}
+			return &getSkillResult{
+				ResultType: "complete",
+				Skill:      entry,
+				TTLMs:      skills.CacheTTLMs,
+				CacheScope: "public",
+			}, nil
+		}); err != nil {
+		panic(fmt.Sprintf("register skills/get: %v", err))
+	}
 }
 
 // Handler returns the root HTTP handler.

@@ -2,10 +2,13 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,6 +152,220 @@ func TestMCPToolListMetadata(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("missing tool %q in %#v", want, resp.Result.Tools)
 		}
+	}
+}
+
+func testServerConfig(t *testing.T) config.Config {
+	t.Helper()
+	return config.Config{
+		Listen:                ":0",
+		Model:                 "cohere-nano",
+		BaseURL:               "http://asr:8000",
+		MaxInFlight:           1,
+		HTTPTimeout:           time.Minute,
+		SummarizerBaseURL:     "http://127.0.0.1:8000",
+		DigestAudioDir:        t.TempDir(),
+		DigestAudioTTLMinutes: 30,
+	}
+}
+
+func postMCP(t *testing.T, h http.Handler, body []byte, method, name string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	if method != "" {
+		req.Header.Set("Mcp-Method", method)
+	}
+	if name != "" {
+		req.Header.Set("Mcp-Name", name)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestMCPDiscoverSkillsExtension(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
+	rpc := []byte(`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	rr := postMCP(t, s.Handler(), rpc, "server/discover", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Result struct {
+			Capabilities struct {
+				Resources  map[string]any `json:"resources"`
+				Extensions map[string]any `json:"extensions"`
+			} `json:"capabilities"`
+			Meta map[string]any `json:"_meta"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("json: %v body=%s", err, rr.Body.String())
+	}
+	if resp.Result.Capabilities.Resources == nil {
+		t.Fatalf("missing resources capability: %s", rr.Body.String())
+	}
+	if _, ok := resp.Result.Capabilities.Extensions["io.modelcontextprotocol/skills"]; !ok {
+		t.Fatalf("missing skills extension: %s", rr.Body.String())
+	}
+	info, _ := resp.Result.Meta["io.modelcontextprotocol/serverInfo"].(map[string]any)
+	if title, _ := info["title"].(string); title != "Cohere Transcribe MCP" {
+		t.Fatalf("serverInfo.title=%v body=%s", info["title"], rr.Body.String())
+	}
+}
+
+func mcpMetaParams(extra map[string]any) map[string]any {
+	params := map[string]any{
+		"_meta": map[string]any{
+			"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+			"io.modelcontextprotocol/clientInfo": map[string]any{
+				"name":    "test",
+				"version": "0",
+			},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		},
+	}
+	for k, v := range extra {
+		params[k] = v
+	}
+	return params
+}
+
+func TestMCPSkillsListAndResourceRead(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
+
+	listRPC, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "skills/list",
+		"params":  mcpMetaParams(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := postMCP(t, s.Handler(), listRPC, "skills/list", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var listResp struct {
+		Result struct {
+			ResultType string `json:"resultType"`
+			Skills     []struct {
+				URI         string         `json:"uri"`
+				Frontmatter map[string]any `json:"frontmatter"`
+				Resources   []struct {
+					URI    string `json:"uri"`
+					Digest string `json:"digest"`
+					Size   int    `json:"size"`
+				} `json:"resources"`
+			} `json:"skills"`
+			TTLMs      int    `json:"ttlMs"`
+			CacheScope string `json:"cacheScope"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("list json: %v body=%s", err, rr.Body.String())
+	}
+	if listResp.Error != nil {
+		t.Fatalf("list error: %+v body=%s", listResp.Error, rr.Body.String())
+	}
+	if listResp.Result.ResultType != "complete" {
+		t.Fatalf("resultType=%q", listResp.Result.ResultType)
+	}
+	if listResp.Result.TTLMs <= 0 || listResp.Result.CacheScope != "public" {
+		t.Fatalf("cache fields ttl=%d scope=%q", listResp.Result.TTLMs, listResp.Result.CacheScope)
+	}
+	if len(listResp.Result.Skills) < 1 {
+		t.Fatalf("expected ≥1 skill: %s", rr.Body.String())
+	}
+	skill := listResp.Result.Skills[0]
+	if skill.URI == "" || skill.Frontmatter["name"] == nil || skill.Frontmatter["description"] == nil {
+		t.Fatalf("incomplete skill entry: %#v", skill)
+	}
+	if len(skill.Resources) < 1 {
+		t.Fatalf("empty skill manifest: %#v", skill)
+	}
+	manifest := skill.Resources[0]
+
+	readRPC, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "resources/read",
+		"params":  mcpMetaParams(map[string]any{"uri": manifest.URI}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = postMCP(t, s.Handler(), readRPC, "resources/read", manifest.URI)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("read status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var readResp struct {
+		Result struct {
+			Contents []struct {
+				URI  string `json:"uri"`
+				Text string `json:"text"`
+			} `json:"contents"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &readResp); err != nil {
+		t.Fatalf("read json: %v body=%s", err, rr.Body.String())
+	}
+	if readResp.Error != nil {
+		t.Fatalf("read error: %+v body=%s", readResp.Error, rr.Body.String())
+	}
+	if len(readResp.Result.Contents) != 1 {
+		t.Fatalf("contents=%d body=%s", len(readResp.Result.Contents), rr.Body.String())
+	}
+	text := readResp.Result.Contents[0].Text
+	if len(text) != manifest.Size {
+		t.Fatalf("size mismatch read=%d manifest=%d", len(text), manifest.Size)
+	}
+	sum := sha256.Sum256([]byte(text))
+	wantDigest := "sha256:" + hex.EncodeToString(sum[:])
+	if wantDigest != manifest.Digest {
+		t.Fatalf("digest mismatch got=%s want=%s", wantDigest, manifest.Digest)
+	}
+	if !strings.Contains(text, "name: cohere-transcribe") {
+		t.Fatalf("SKILL.md missing expected frontmatter: %q", text[:min(120, len(text))])
+	}
+
+	getRPC, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "skills/get",
+		"params":  mcpMetaParams(map[string]any{"uri": skill.URI}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = postMCP(t, s.Handler(), getRPC, "skills/get", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("get status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var getResp struct {
+		Result struct {
+			Skill struct {
+				URI string `json:"uri"`
+			} `json:"skill"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("get json: %v body=%s", err, rr.Body.String())
+	}
+	if getResp.Result.Skill.URI != skill.URI {
+		t.Fatalf("get uri=%q want %q", getResp.Result.Skill.URI, skill.URI)
 	}
 }
 
