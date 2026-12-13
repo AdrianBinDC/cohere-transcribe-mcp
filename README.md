@@ -37,6 +37,8 @@ curl -fsS http://127.0.0.1:8084/healthz
 
 Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
+The default setup binds MCP to **localhost only**: the Go binary listens on `127.0.0.1:8084`, and Compose maps **`127.0.0.1:8084:8084`** on the host (the container still uses `MCP_LISTEN=:8084` internally). To expose MCP on your LAN, explicitly set `MCP_LISTEN=0.0.0.0:8084` for a bare-metal run, or change the Compose port publish to `"8084:8084"`.
+
 ---
 
 ## 🛠️ Tools
