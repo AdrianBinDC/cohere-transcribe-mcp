@@ -168,7 +168,7 @@ actionlint
 docker build -t cohere-transcribe-mcp:ci .
 ```
 
-GitHub Actions runs the same checks as **separate jobs** (`gofmt`, `vet`, `golangci-lint`, `test`, `shellcheck`, `hadolint`, `actionlint`, `docker`), plus a thin `ci` aggregator that turns green when all of them pass.
+GitHub Actions runs the same checks as **separate jobs** (`gofmt`, `vet`, `golangci-lint`, `test`, `shellcheck`, `hadolint`, `actionlint`, `docker`), plus a thin aggregator check named `CI` that turns green when all of them pass (required by branch protection).
 
 ---
 

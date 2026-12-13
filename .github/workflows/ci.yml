@@ -152,9 +152,10 @@ jobs:
       - name: Build Docker image
         run: docker build -t cohere-transcribe-mcp:ci .
 
-  # Single "all green" signal for branch protection; individual jobs stay visible above.
+  # Required status check name on main is "CI"; keep that exact label.
+  # Individual jobs above stay visible in the Checks UI.
   ci:
-    name: ci
+    name: CI
     runs-on: ubuntu-latest
     needs:
       - gofmt
