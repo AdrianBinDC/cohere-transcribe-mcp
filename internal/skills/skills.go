@@ -6,7 +6,6 @@ import (
 	"embed"
 	"encoding/hex"
 	"fmt"
-	"io/fs"
 	"strings"
 )
 
@@ -89,11 +88,6 @@ func init() {
 			Size:   len(data),
 		}},
 	}
-
-	// Keep embed.FS walk available for future supporting files under the skill dir.
-	_ = fs.WalkDir(skillFS, "cohere-transcribe", func(path string, d fs.DirEntry, err error) error {
-		return err
-	})
 }
 
 // List returns every skill entry this server publishes.
