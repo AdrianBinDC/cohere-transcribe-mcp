@@ -105,13 +105,24 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
-	caps := &mcp.ServerCapabilities{}
+	// Catalog is fixed at process start: no listChanged notifications, no MCP logging.
+	// Positive ttlMs lets hosts cache discover/tools/list (and other cacheable results).
+	const catalogTTLMs = 300_000 // 5 minutes
+	caps := &mcp.ServerCapabilities{
+		Tools: &mcp.ToolCapabilities{ListChanged: false},
+	}
 	caps.AddExtension(skills.ExtensionID, map[string]any{})
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "cohere-transcribe-mcp",
 		Title:   "Cohere Transcribe MCP",
 		Version: "0.1.0",
-	}, &mcp.ServerOptions{Capabilities: caps})
+	}, &mcp.ServerOptions{
+		Capabilities: caps,
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+			c.TTLMs = catalogTTLMs
+			c.CacheScope = "public"
+		},
+	})
 	registerSkills(mcpServer)
 	// readOnly: SQLite cache only; openWorld: fetches URL/path audio; idempotent when cache keys match.
 	mcp.AddTool(mcpServer, &mcp.Tool{
