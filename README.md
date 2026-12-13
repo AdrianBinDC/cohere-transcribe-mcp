@@ -9,6 +9,7 @@ This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay
 ## ✨ Why use it
 
 - 🧰 **Five purpose-built MCP tools** — `transcribe`, `captions`, `digest`, `clip`, and `lookup`. Each does one job well, and you only pay GPU/LLM time for what you actually ask for.
+- 📘 **Skills over MCP** — ships an embedded Agent Skill (`skill://cohere-transcribe/SKILL.md`) so hosts that support `io.modelcontextprotocol/skills` can load the intended tool choreography without an external skill file.
 - 🎧 **Quote and topic clips** — `clip` finds one spoken passage from an exact quote, an approximate quote, or a topic, then checks the chosen boundaries before cutting the MP3.
 - ✂️ **Tight, ad-free listening digests** — `digest` summarizes an episode, picks the high-signal timed segments (dropping ads, sponsor reads, long previews, and filler), snaps cuts to nearby silence with `ffmpeg`, stitches a compact MP3, and writes an abbreviated summary of what survived.
 - ⚡ **Zero wasted GPU or LLM work** — transcripts, word timestamps, summaries, and keep ranges are keyed by audio content hash and cached in SQLite for **30 days** across tools. Abbreviated MP3s live on disk for **30 minutes** and rebuild audio-only from cached keep ranges if expired.

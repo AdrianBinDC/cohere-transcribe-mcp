@@ -82,7 +82,8 @@ flowchart LR
 |---|---|
 | `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
 | `internal/config` | Environment loading and validation (`COHERE_*`, `MCP_*`) |
-| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`, `clip`, `lookup`) with Origin checks + MP3 expiry sweeper |
+| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`, `clip`, `lookup`) with Origin checks, Skills extension (`skills/list` / `skills/get`), + MP3 expiry sweeper |
+| `internal/skills` | Embedded Agent Skill (`skill://cohere-transcribe/SKILL.md`) served via Resources + `io.modelcontextprotocol/skills` |
 | `internal/source` | Local path confinement (`MCP_AUDIO_ROOT`) + URL download with redirect cap and consistent `User-Agent` |
 | `internal/cohere` | Multipart client for `/v1/audio/transcriptions` (plain and `verbose_json` word timestamps) |
 | `internal/media` | `ffprobe` probing, `ffmpeg` oversized split, `silencedetect` parsing, silence-edge snapping with word-time fallback, span merge, and MP3 cut/concat |
