@@ -23,10 +23,14 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_DIGEST_AUDIO_DIR", "")
 	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "")
 	t.Setenv("MCP_ALLOWED_ORIGINS", "")
+	t.Setenv("MCP_JSON_RESPONSE", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
+	}
+	if cfg.JSONResponse {
+		t.Fatal("JSONResponse should default false (SSE enabled)")
 	}
 	if len(cfg.AllowedOrigins) != 0 {
 		t.Fatalf("AllowedOrigins=%v", cfg.AllowedOrigins)

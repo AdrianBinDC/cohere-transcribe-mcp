@@ -112,6 +112,7 @@ flowchart LR
 | `MCP_MAX_DURATION_S` | `3900` | Split threshold (keep under vLLM decode cap) |
 | `MCP_MAX_FILE_SIZE_MB` | `700` | Split / reject threshold |
 | `MCP_HTTP_TIMEOUT_S` | `600` | Upstream HTTP timeout |
+| `MCP_JSON_RESPONSE` | `0` (off) | When `1`/`true`, force `application/json` MCP responses. Default is SSE so long tools can emit `notifications/progress` and cancel when the client disconnects. |
 
 ### SQLite cache
 

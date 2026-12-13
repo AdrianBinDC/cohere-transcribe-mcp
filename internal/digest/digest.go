@@ -116,6 +116,9 @@ type Result struct {
 	CacheHits                  CacheHits   `json:"cache_hits"`
 }
 
+// Progress reports coarse digest stages to the MCP client (optional).
+type Progress func(done, total float64, message string)
+
 // Request bundles inputs and dependencies for one digest execution.
 type Request struct {
 	Path            string
@@ -133,6 +136,7 @@ type Request struct {
 	ASR         ASRSource
 	Summarizer  Summarizer
 	Media       MediaOps
+	Progress    Progress
 }
 
 // CacheKey builds the digest cache key from audio content hash and settings that change the result.
@@ -164,8 +168,16 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		ops = defaultMediaOps{}
 	}
 
+	const digestStages = 5.0
+	report := func(done float64, message string) {
+		if req.Progress != nil {
+			req.Progress(done, digestStages, message)
+		}
+	}
+
 	// Best-effort sweep of expired short-lived MP3s.
 	_, _ = req.Audio.CleanupExpired()
+	report(0, "resolving digest inputs")
 
 	sumModel, err := req.Summarizer.ResolveModel(ctx, req.SummarizerModel)
 	if err != nil {
@@ -210,6 +222,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		needTranscript := strings.TrimSpace(transcriptText) == "" && !hits.FullSummary
 
 		if needWords || (needTranscript && len(words) == 0) {
+			report(1, "running ASR for transcript and word timestamps")
 			verbose, err := req.ASR.TranscribeVerbose(ctx, req.Path, req.Model, req.Language, req.TranscriptMode)
 			if err != nil {
 				return nil, err
@@ -265,6 +278,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		if strings.TrimSpace(transcriptText) == "" {
 			return nil, fmt.Errorf("digest: empty transcript")
 		}
+		report(2, "summarizing full transcript")
 		summary, err := req.Summarizer.FullSummary(ctx, sumModel, transcriptText)
 		if err != nil {
 			return nil, err
@@ -275,6 +289,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 
 	// Step 6 & 7: Timed keep ranges + silence snapping (unless cached).
 	if !hits.KeepRanges {
+		report(3, "selecting keep ranges")
 		sents := BuildSentences(words)
 		if len(sents) == 0 {
 			return nil, fmt.Errorf("digest: no sentences available from word timestamps")
@@ -298,6 +313,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	if audioHit {
 		hits.Audio = true
 	} else {
+		report(4, "cutting abbreviated MP3")
 		dest := req.Audio.Path(digestKey)
 		if err := ops.CutAndJoinMP3(ctx, req.Path, ToMediaSpans(rec.KeepRanges), dest); err != nil {
 			return nil, err
@@ -308,6 +324,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 
 	// Step 9: Abbreviated summary of kept text (unless cached).
 	if !hits.AbbreviatedSummary {
+		report(5, "writing abbreviated summary")
 		kept := KeptText(words, rec.KeepRanges)
 		if strings.TrimSpace(kept) == "" {
 			kept = transcriptText
