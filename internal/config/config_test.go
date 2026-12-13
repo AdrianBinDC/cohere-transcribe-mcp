@@ -22,10 +22,14 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_SUMMARIZER_API_KEY", "")
 	t.Setenv("MCP_DIGEST_AUDIO_DIR", "")
 	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "")
+	t.Setenv("MCP_ALLOWED_ORIGINS", "")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.AllowedOrigins) != 0 {
+		t.Fatalf("AllowedOrigins=%v", cfg.AllowedOrigins)
 	}
 	if cfg.Listen != ":8084" {
 		t.Fatalf("Listen=%q", cfg.Listen)
@@ -99,5 +103,36 @@ func TestLoadRejectsBadDigestAudioTTL(t *testing.T) {
 	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "0")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for MCP_DIGEST_AUDIO_TTL_MINUTES=0")
+	}
+}
+
+func TestLoadAllowedOrigins(t *testing.T) {
+	t.Setenv("MCP_LISTEN", ":8084")
+	t.Setenv("COHERE_BASE_URL", "http://127.0.0.1:8011")
+	t.Setenv("MCP_MAX_IN_FLIGHT", "8")
+	t.Setenv("MCP_ALLOWED_ORIGINS", "https://app.example.com, http://127.0.0.1:3000")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"https://app.example.com", "http://127.0.0.1:3000"}
+	if len(cfg.AllowedOrigins) != len(want) {
+		t.Fatalf("AllowedOrigins=%v", cfg.AllowedOrigins)
+	}
+	for i := range want {
+		if cfg.AllowedOrigins[i] != want[i] {
+			t.Fatalf("AllowedOrigins[%d]=%q want %q", i, cfg.AllowedOrigins[i], want[i])
+		}
+	}
+}
+
+func TestLoadRejectsBadAllowedOrigins(t *testing.T) {
+	t.Setenv("MCP_LISTEN", ":8084")
+	t.Setenv("COHERE_BASE_URL", "http://127.0.0.1:8011")
+	t.Setenv("MCP_MAX_IN_FLIGHT", "8")
+	t.Setenv("MCP_ALLOWED_ORIGINS", "https://app.example.com/path")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for origin with path")
 	}
 }

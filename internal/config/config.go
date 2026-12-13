@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +21,7 @@ type Config struct {
 	HTTPTimeout           time.Duration
 	MaxDurationS          float64
 	MaxFileSizeMB         int64
+	AllowedOrigins        []string // extra Origins allowed on /mcp (same-origin always ok)
 	CacheEnabled          bool
 	CacheDB               string
 	CacheTTLDays          int
@@ -41,6 +43,7 @@ func Load() (Config, error) {
 		HTTPTimeout:           time.Duration(getenvInt("MCP_HTTP_TIMEOUT_S", 600)) * time.Second,
 		MaxDurationS:          getenvFloat("MCP_MAX_DURATION_S", 3900),
 		MaxFileSizeMB:         int64(getenvInt("MCP_MAX_FILE_SIZE_MB", 700)),
+		AllowedOrigins:        nil,
 		CacheEnabled:          getenvBool("MCP_CACHE", true),
 		CacheDB:               getenv("MCP_CACHE_DB", ""),
 		CacheTTLDays:          getenvInt("MCP_CACHE_TTL_DAYS", 30),
@@ -50,6 +53,11 @@ func Load() (Config, error) {
 		DigestAudioDir:        strings.TrimSpace(getenv("MCP_DIGEST_AUDIO_DIR", "")),
 		DigestAudioTTLMinutes: getenvInt("MCP_DIGEST_AUDIO_TTL_MINUTES", 30),
 	}
+	origins, err := parseAllowedOrigins(os.Getenv("MCP_ALLOWED_ORIGINS"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AllowedOrigins = origins
 	if cfg.CacheDB == "" {
 		cfg.CacheDB = defaultCacheDB()
 	}
@@ -72,6 +80,56 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COHERE_BASE_URL must not be empty")
 	}
 	return cfg, nil
+}
+
+// parseAllowedOrigins splits a comma-separated Origin allowlist.
+// Empty input yields nil. Each entry must be an absolute http(s) origin
+// (scheme + host[+port], no path), e.g. https://app.example.com.
+func parseAllowedOrigins(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		origin := strings.TrimSpace(p)
+		if origin == "" {
+			continue
+		}
+		if err := validateOrigin(origin); err != nil {
+			return nil, fmt.Errorf("MCP_ALLOWED_ORIGINS: %w", err)
+		}
+		out = append(out, origin)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func validateOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("invalid origin %q: %w", origin, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("origin %q must use http or https", origin)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("origin %q must include a host", origin)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("origin %q must not include a path", origin)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return fmt.Errorf("origin %q must not include userinfo, query, or fragment", origin)
+	}
+	// Normalize trailing slash away so AddTrustedOrigin keys match browser Origins.
+	if strings.HasSuffix(origin, "/") {
+		return fmt.Errorf("origin %q must not end with /", origin)
+	}
+	return nil
 }
 
 // CacheTTL returns the cache entry lifetime. Zero means no expiry.

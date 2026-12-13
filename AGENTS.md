@@ -69,7 +69,7 @@ flowchart LR
 |---|---|
 | `cmd/cohere-transcribe-mcp` | Process entrypoint (`slog` JSON logger, config load, HTTP server start) |
 | `internal/config` | Environment loading and validation (`COHERE_*`, `MCP_*`) |
-| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`) + MP3 expiry sweeper |
+| `internal/server` | `/healthz` + stateless streamable HTTP MCP at `/mcp` (`transcribe`, `captions`, `digest`) with Origin checks + MP3 expiry sweeper |
 | `internal/source` | Local path confinement (`MCP_AUDIO_ROOT`) + URL download with redirect cap and consistent `User-Agent` |
 | `internal/cohere` | Multipart client for `/v1/audio/transcriptions` (plain and `verbose_json` word timestamps) |
 | `internal/media` | `ffprobe` probing, `ffmpeg` oversized split, `silencedetect` parsing, silence-edge snapping with word-time fallback, span merge, and MP3 cut/concat |
@@ -92,6 +92,7 @@ flowchart LR
 | `COHERE_BASE_URL` | `http://127.0.0.1:8011` | Upstream vLLM (Compose: `http://asr:8000`) |
 | `COHERE_MODEL` | `cohere-nano` | Default ASR model id |
 | `MCP_AUDIO_ROOT` | empty | Optional path jail for local files |
+| `MCP_ALLOWED_ORIGINS` | empty | Extra Origins allowed on `/mcp` (comma-separated absolute `http(s)` origins). Same-origin and requests with no `Origin` are always allowed; anything else gets HTTP 403. |
 | `MCP_MAX_IN_FLIGHT` | `8` | Client-side concurrency semaphore |
 | `MCP_MAX_DURATION_S` | `3900` | Split threshold (keep under vLLM decode cap) |
 | `MCP_MAX_FILE_SIZE_MB` | `700` | Split / reject threshold |

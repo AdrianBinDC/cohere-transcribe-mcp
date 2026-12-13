@@ -82,12 +82,29 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
 	}, s.handleDigest)
 
-	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+	var mcpHandler http.Handler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	s.mux.Handle("/mcp", handler)
-	s.mux.Handle("/mcp/", handler)
+	// MCP Streamable HTTP MUST reject disallowed Origin headers (DNS rebinding).
+	// Missing Origin (curl / most native clients) remains allowed.
+	mcpHandler = withOriginProtection(mcpHandler, cfg.AllowedOrigins, log)
+	s.mux.Handle("/mcp", mcpHandler)
+	s.mux.Handle("/mcp/", mcpHandler)
 	return s
+}
+
+// withOriginProtection wraps h with Go's CrossOriginProtection.
+// Same-origin (Origin host matches Host) is always allowed; cfgTrusted lists
+// additional absolute Origins (e.g. https://app.example.com).
+func withOriginProtection(h http.Handler, trusted []string, log *slog.Logger) http.Handler {
+	protection := http.NewCrossOriginProtection()
+	for _, origin := range trusted {
+		if err := protection.AddTrustedOrigin(origin); err != nil {
+			log.Error("ignoring invalid trusted origin", "origin", origin, "err", err)
+			continue
+		}
+	}
+	return protection.Handler(h)
 }
 
 func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, any, error) {
@@ -177,6 +194,7 @@ func (s *Server) ListenAndServe() error {
 		"cohere_base_url", s.cfg.BaseURL,
 		"model", s.cfg.Model,
 		"mcp", fmt.Sprintf("http://%s/mcp", trimListen(s.cfg.Listen)),
+		"allowed_origins", s.cfg.AllowedOrigins,
 		"cache_enabled", s.cacheReady,
 		"cache_db", s.cfg.CacheDB,
 		"cache_ttl_days", s.cfg.CacheTTLDays,
