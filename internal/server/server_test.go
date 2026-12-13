@@ -36,7 +36,7 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestMCPRegistersDigestTool(t *testing.T) {
+func TestMCPToolListMetadata(t *testing.T) {
 	cfg := config.Config{
 		Listen:                ":0",
 		Model:                 "cohere-nano",
@@ -61,16 +61,89 @@ func TestMCPRegistersDigestTool(t *testing.T) {
 	var resp struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name         string         `json:"name"`
+				Title        string         `json:"title"`
+				Annotations  map[string]any `json:"annotations"`
+				OutputSchema map[string]any `json:"outputSchema"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("json: %v (body=%s)", err, rr.Body.String())
 	}
+
+	wantTitles := map[string]string{
+		"transcribe": "Transcribe audio",
+		"captions":   "Build captions",
+		"clip":       "Extract audio clip",
+		"digest":     "Digest audio",
+		"lookup":     "Lookup cached audio",
+	}
+	wantReadOnly := map[string]bool{
+		"transcribe": true,
+		"captions":   true,
+		"clip":       false,
+		"digest":     false,
+		"lookup":     true,
+	}
+	wantOpenWorld := map[string]bool{
+		"transcribe": true,
+		"captions":   true,
+		"clip":       true,
+		"digest":     true,
+		"lookup":     false,
+	}
+
 	found := map[string]bool{}
 	for _, tool := range resp.Result.Tools {
 		found[tool.Name] = true
+		if tool.Title != wantTitles[tool.Name] {
+			t.Errorf("tool %q title=%q want %q", tool.Name, tool.Title, wantTitles[tool.Name])
+		}
+		if tool.Annotations == nil {
+			t.Fatalf("tool %q missing annotations", tool.Name)
+		}
+		if ro, ok := tool.Annotations["readOnlyHint"].(bool); !ok || ro != wantReadOnly[tool.Name] {
+			t.Errorf("tool %q readOnlyHint=%v want %v", tool.Name, tool.Annotations["readOnlyHint"], wantReadOnly[tool.Name])
+		}
+		if idem, ok := tool.Annotations["idempotentHint"].(bool); !ok || !idem {
+			t.Errorf("tool %q idempotentHint=%v want true", tool.Name, tool.Annotations["idempotentHint"])
+		}
+		if ow, ok := tool.Annotations["openWorldHint"].(bool); !ok || ow != wantOpenWorld[tool.Name] {
+			t.Errorf("tool %q openWorldHint=%v want %v", tool.Name, tool.Annotations["openWorldHint"], wantOpenWorld[tool.Name])
+		}
+		if tool.OutputSchema == nil {
+			t.Fatalf("tool %q missing outputSchema", tool.Name)
+		}
+		if tool.OutputSchema["type"] != "object" {
+			t.Errorf("tool %q outputSchema.type=%v want object", tool.Name, tool.OutputSchema["type"])
+		}
+		props, ok := tool.OutputSchema["properties"].(map[string]any)
+		if !ok || len(props) == 0 {
+			t.Errorf("tool %q outputSchema.properties missing or empty", tool.Name)
+		}
+		switch tool.Name {
+		case "transcribe":
+			if props["text"] == nil || props["duration_seconds"] == nil {
+				t.Errorf("transcribe outputSchema missing text/duration_seconds: %#v", props)
+			}
+		case "captions":
+			if props["srt"] == nil || props["vtt"] == nil {
+				t.Errorf("captions outputSchema missing srt/vtt: %#v", props)
+			}
+		case "digest":
+			if props["full_summary"] == nil || props["audio_path"] == nil {
+				t.Errorf("digest outputSchema missing full_summary/audio_path: %#v", props)
+			}
+		case "clip":
+			if props["audio_path"] == nil || props["clip_text"] == nil {
+				t.Errorf("clip outputSchema missing audio_path/clip_text: %#v", props)
+			}
+		case "lookup":
+			if props["matches"] == nil || props["count"] == nil {
+				t.Errorf("lookup outputSchema missing matches/count: %#v", props)
+			}
+		}
 	}
 	for _, want := range []string{"transcribe", "captions", "digest", "clip", "lookup"} {
 		if !found[want] {

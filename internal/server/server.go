@@ -12,9 +12,16 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cache"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 )
+
+func boolPtr(v bool) *bool {
+	return &v
+}
 
 // Server is the HTTP front door.
 type Server struct {
@@ -100,25 +107,40 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 		Name:    "cohere-transcribe-mcp",
 		Version: "0.1.0",
 	}, nil)
+	// readOnly: SQLite cache only; openWorld: fetches URL/path audio; idempotent when cache keys match.
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Title:       "Transcribe audio",
 		Name:        "transcribe",
 		Description: "Transcribe audio from a local path or URL via Cohere Transcribe. Returns raw transcript text plus duration. Does not summarize.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(true)},
 	}, s.handleTranscribe)
+	// readOnly: cache timestamps only; openWorld: same audio source as transcribe.
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Title:       "Build captions",
 		Name:        "captions",
 		Description: "Build SRT and WebVTT captions from word timestamps. Reuses cached timestamps when present. Does not change transcribe.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(true)},
 	}, s.handleCaptions)
+	// Writes a short-lived clip MP3; idempotent when clip/audio cache keys match; not destructive.
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Title:       "Extract audio clip",
 		Name:        "clip",
 		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording by source or cached content_hash. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, and the chosen times.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, IdempotentHint: true, OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 	}, s.handleClip)
+	// Writes a short-lived digest MP3; idempotent when cache keys match; not destructive.
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Title:       "Digest audio",
 		Name:        "digest",
 		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, IdempotentHint: true, OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 	}, s.handleDigest)
+	// readOnly: SQLite metadata search only; closed world (no network IO).
 	mcp.AddTool(mcpServer, &mcp.Tool{
+		Title:       "Lookup cached audio",
 		Name:        "lookup",
 		Description: "Search cached audio metadata by podcast, episode, source, or content_hash. Returns stored source references and whether transcripts, word timestamps, digests, or clips are cached.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(false)},
 	}, s.handleLookup)
 
 	var mcpHandler http.Handler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
@@ -146,7 +168,7 @@ func withOriginProtection(h http.Handler, trusted []string, log *slog.Logger) ht
 	return protection.Handler(h)
 }
 
-func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, *clip.Result, error) {
 	snap := true
 	if args.SnapToSilence != nil {
 		snap = *args.SnapToSilence
@@ -180,7 +202,7 @@ func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args cl
 	}, out, nil
 }
 
-func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args lookupArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args lookupArgs) (*mcp.CallToolResult, *transcribe.LookupResult, error) {
 	out, err := s.svc.Lookup(ctx, transcribe.MetadataQuery{
 		ContentHash: args.ContentHash,
 		Source:      args.Source,
@@ -201,7 +223,7 @@ func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}, out, nil
 }
 
-func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, *digest.Result, error) {
 	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
 		Source:          args.Source,
 		Podcast:         args.Podcast,
@@ -223,7 +245,7 @@ func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}, out, nil
 }
 
-func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *captions.ExportResult, error) {
 	out, err := s.svc.Captions(ctx, transcribe.Request{
 		Source:         args.Source,
 		Model:          args.Model,
@@ -244,7 +266,7 @@ func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, arg
 	}, out, nil
 }
 
-func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *transcribe.Result, error) {
 	out, err := s.svc.Run(ctx, transcribe.Request{
 		Source:         args.Source,
 		Model:          args.Model,
