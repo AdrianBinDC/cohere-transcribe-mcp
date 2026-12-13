@@ -73,6 +73,35 @@ func TestMergeSpans(t *testing.T) {
 	}
 }
 
+func TestCutMP3(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.wav")
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v (%s)", err, string(out))
+	}
+	dest := filepath.Join(dir, "clip.mp3")
+	if err := CutMP3(context.Background(), src, Span{Start: 0.5, End: 1.7}, dest); err != nil {
+		t.Fatalf("CutMP3: %v", err)
+	}
+	st, err := os.Stat(dest)
+	if err != nil || st.Size() == 0 {
+		t.Fatalf("dest missing or empty: err=%v", err)
+	}
+	if _, err := exec.LookPath("ffprobe"); err == nil {
+		p, err := ProbeFile(context.Background(), dest)
+		if err != nil {
+			t.Fatalf("ProbeFile: %v", err)
+		}
+		if math.Abs(p.DurationS-1.2) > 0.35 {
+			t.Fatalf("duration=%.3f want ~1.2", p.DurationS)
+		}
+	}
+}
+
 func TestCutAndJoinMP3(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not installed")

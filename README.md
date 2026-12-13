@@ -1,6 +1,6 @@
 # 🎙️ cohere-transcribe-mcp
 
-Turn any local audio file or podcast URL into **clean transcripts**, **synced SRT/WebVTT captions**, or **condensed, ad-free audio digests with summaries** — all through one lightweight HTTP [MCP](https://modelcontextprotocol.io/) server powered by local [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) on vLLM.
+Turn any local audio file or podcast URL into **clean transcripts**, **synced SRT/WebVTT captions**, **condensed, ad-free audio digests with summaries**, or **short speech clips** — all through one lightweight HTTP [MCP](https://modelcontextprotocol.io/) server powered by local [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (default) or [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) on vLLM.
 
 This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay in your Hugging Face cache volume — never baked into the MCP container image.
 
@@ -8,7 +8,8 @@ This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay
 
 ## ✨ Why use it
 
-- 🧰 **Three purpose-built MCP tools** — `transcribe`, `captions`, and `digest`. Each does one job well, and you only pay GPU/LLM time for what you actually ask for.
+- 🧰 **Five purpose-built MCP tools** — `transcribe`, `captions`, `digest`, `clip`, and `lookup`. Each does one job well, and you only pay GPU/LLM time for what you actually ask for.
+- 🎧 **Quote and topic clips** — `clip` finds one spoken passage from an exact quote, an approximate quote, or a topic, then checks the chosen boundaries before cutting the MP3.
 - ✂️ **Tight, ad-free listening digests** — `digest` summarizes an episode, picks the high-signal timed segments (dropping ads, sponsor reads, long previews, and filler), snaps cuts to nearby silence with `ffmpeg`, stitches a compact MP3, and writes an abbreviated summary of what survived.
 - ⚡ **Zero wasted GPU or LLM work** — transcripts, word timestamps, summaries, and keep ranges are keyed by audio content hash and cached in SQLite for **30 days** across tools. Abbreviated MP3s live on disk for **30 minutes** and rebuild audio-only from cached keep ranges if expired.
 - 🎧 **Built for real-world podcasts** — follows CDN redirects automatically, splits multi-hour audio over ~65 minutes on the client side, and transcribes chunks in parallel (`MCP_MAX_IN_FLIGHT`).
@@ -18,9 +19,9 @@ This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay
 flowchart LR
     Client["MCP Client<br/>(Hermes / Agent)"] -->|"HTTP POST /mcp"| MCP["cohere-transcribe-mcp<br/>:8084 + ffmpeg"]
     MCP -->|"multipart audio"| ASR["Cohere Transcribe vLLM<br/>:8011 /v1/audio/transcriptions"]
-    MCP -.->|"digest only · thinking off"| LLM["Local Summarizer LLM<br/>:8000 /v1/chat/completions"]
-    MCP <-->|"30-day JSON cache"| DB[("SQLite WAL<br/>transcripts · words · digests")]
-    MCP -->|"30-min TTL"| MP3["Abbreviated MP3s<br/>MCP_DIGEST_AUDIO_DIR"]
+    MCP -.->|"digest and clip query · thinking off"| LLM["Local Summarizer LLM<br/>:8000 /v1/chat/completions"]
+    MCP <-->|"30-day JSON cache"| DB[("SQLite WAL<br/>transcripts · words · digests · clips · metadata")]
+    MCP -->|"30-min TTL"| MP3["Digest and clip MP3s<br/>MCP_DIGEST_AUDIO_DIR"]
 ```
 
 ---
@@ -45,6 +46,8 @@ Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 | 📝 `transcribe` | Fast raw transcript text | Yes (cached 30d) | Never | Transcript text + duration |
 | 💬 `captions` | Subtitles / time-synced text | Word timestamps (cached 30d) | Never | `srt` + `vtt` + cue count |
 | ✂️ `digest` | Summaries + shortened ad-free MP3 | Reuses transcript & word caches | Only when missing from cache | Full summary, short summary, 30m MP3 path |
+| 🎧 `clip` | One quote, topic, or timestamp range | Reuses word timestamps; fetches them on a query miss | Only for `query` clips, to choose and then verify | Clip text, times, and a 30m MP3 path |
+| 🔎 `lookup` | Find previously processed episodes | Never | Never | Stored metadata, source refs, and cache status |
 
 ### 1. 📝 `transcribe(source, model?, language?, transcript_mode?)`
 
@@ -101,6 +104,76 @@ Example response:
 
 ---
 
+### 4. 🎧 `clip(source?, content_hash?, podcast?, episode?, query?, start_seconds?, end_seconds?, max_duration_s?, pad_before_s?, pad_after_s?, snap_to_silence?, model?, language?, transcript_mode?, summarizer_model?)`
+
+Extracts one contiguous speech clip from a recording such as *Example Podcast — Episode 42*. Provide either `source` or a cached `content_hash` from `lookup`, and either `query` or both `start_seconds` and `end_seconds`.
+
+Optional `podcast` and `episode` hints can be passed on `transcribe`, `captions`, `digest`, or `clip` when an audio file lacks container ID3 tags.
+
+**Quote or topic.** Pass `query` with an exact quote, an approximate quote, or a short description of the moment:
+
+```json
+{
+  "source": "https://example.com/episode-42.mp3",
+  "podcast": "Example Podcast",
+  "episode": "Episode 42",
+  "query": "the two things that never become obsolete"
+}
+```
+
+For a query, `clip` reuses cached word timestamps, or fetches them once if they are missing. It groups those words into numbered sentences and looks for an exact phrase match. The local model then chooses the smallest sentence range that matches the request. A second pass checks that choice against the candidate and a few neighboring sentences. That check can shrink or expand the start and end so the clip stays on the requested line, and it rejects a candidate that does not match. The accepted boundaries are the ones used for the final cut.
+
+**Explicit times.** Pass `start_seconds` and `end_seconds` to cut a known window. This path does not call the local model and does not start transcription. If word timestamps are already cached, the clip text is filled in from them.
+
+```json
+{
+  "source": "https://example.com/episode-42.mp3",
+  "start_seconds": 66.4,
+  "end_seconds": 81.8
+}
+```
+
+**Re-retrieving by `content_hash`.** Pass `content_hash` from `lookup` to cut another clip from a previously processed episode. If the stored source is a URL, re-downloading it is normal work and not an error. If the re-downloaded bytes no longer match `content_hash` (for example, dynamic ad insertion), `clip` fails explicitly instead of cutting shifted timestamps. If the stored source is a local file that no longer exists, `clip` returns a missing-file error naming that path.
+
+Optional controls:
+
+- `max_duration_s` is a soft length target for query clips.
+- `pad_before_s` and `pad_after_s` keep a little extra audio around the chosen span.
+- `snap_to_silence` defaults to `true` and moves cut edges to nearby silence when a pause is close enough. Otherwise the sentence or requested edges stay in place.
+
+The tool returns `clip_text`, the chosen times, and `audio_path`. `MCP_DIGEST_AUDIO_DIR` is the root (keep it dedicated to this cache — the 30-minute sweeper deletes expired `.mp3` files under it). Each clip is stored as `<podcast>/<episode>/<podcast>-<episode>-<short-slug>-<id>.mp3`, using stored metadata or container tags. The MP3 expires after 30 minutes, so copy `audio_path` if you need to keep it. A later identical request reuses the cached boundaries, and rebuilds only the MP3 if that file has expired.
+
+Example response:
+
+```json
+{
+  "audio_path": "/tmp/cohere-transcribe-mcp-digest/example-podcast/episode-42/example-podcast-episode-42-two-kinds-of-tools-abcdef12.mp3",
+  "audio_expires_at": "2026-12-10T18:30:00Z",
+  "start_seconds": 1501.12,
+  "end_seconds": 1505.84,
+  "duration_seconds": 4.75,
+  "original_duration_seconds": 2418.5,
+  "clip_text": "There are two kinds of tools that stay useful for a long time.",
+  "reason": "This sentence states the requested point.",
+  "verified": true,
+  "model": "cohere-nano",
+  "summarizer_model": "local-model",
+  "cache_hits": {
+    "words": true,
+    "clip": false,
+    "audio": false
+  }
+}
+```
+
+Decision logs use the message `clip decision` and record path choice, cache hits, phrase match, model selection, the boundary check, silence snapping, retrieval, and audio rebuilds.
+
+### 5. 🔎 `lookup(content_hash?, source?, podcast?, episode?, query?, limit?)`
+
+Searches the 30-day `audio_metadata` table without calling ASR or the local LLM. Returns each matching episode's `content_hash`, stored `source_url` / `source_path`, resolved podcast and episode names/slugs, container tags, and cache status (`has_transcript`, `has_words`, `has_digest`, `clip_count`).
+
+---
+
 ## 🧠 Caching & no-repeat-work rules
 
 All cache entries are keyed by **audio content SHA-256 + effective settings** (model, language, transcript mode, and summarizer model for digests). Raw source audio is **never** stored in SQLite.
@@ -126,8 +199,11 @@ flowchart TD
 | Word timestamps | SQLite (`word_timestamps`) | 30 days | Reused by `captions` and `digest` |
 | Full summary, short summary, keep ranges | SQLite (`digests`) | 30 days | Reused by `digest`; no repeat LLM calls |
 | Abbreviated MP3 | `MCP_DIGEST_AUDIO_DIR` | 30 minutes | Auto-deleted after 30m; if expired while keep ranges are cached, **only the MP3 is rebuilt** |
+| Clip boundaries and clip text | SQLite (`clips`) | 30 days | Reused by `clip`; an expired MP3 is rebuilt from the cached start and end |
+| Episode metadata and source refs | SQLite (`audio_metadata`) | 30 days (sliding `updated_at`) | Extracted once per audio hash; reused by `lookup` and `clip` folder naming |
+| Clip MP3 | `MCP_DIGEST_AUDIO_DIR/<podcast>/<episode>/` | 30 minutes | Same sweeper as digest audio; keep `MCP_DIGEST_AUDIO_DIR` dedicated to this cache and copy `audio_path` if it should be kept |
 
-- **No hidden work:** summarization runs **only** when `digest` is called and its summary or keep ranges are missing from cache. Plain `transcribe` and `captions` never call the summarizer.
+- **No hidden work:** summarization runs **only** when `digest` is called and its summary or keep ranges are missing from cache. The local model runs for `clip` only when a `query` is requested and that clip is missing from cache. Plain `transcribe` and `captions` never call the summarizer.
 - **Host-readable MP3 path:** Docker Compose bind-mounts `MCP_DIGEST_AUDIO_DIR` (default `/tmp/cohere-transcribe-mcp-digest`) at the same path inside and outside the container so callers can open `audio_path` directly.
 
 ---

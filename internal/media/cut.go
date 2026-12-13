@@ -220,6 +220,52 @@ func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath s
 	return nil
 }
 
+// CutMP3 extracts one span from srcPath into a mono speech MP3 at destPath.
+func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) error {
+	if span.End <= span.Start {
+		return fmt.Errorf("cut: invalid span")
+	}
+	destDir := filepath.Dir(destPath)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("cut: mkdir: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(destDir, ".clip-*.tmp.mp3")
+	if err != nil {
+		return fmt.Errorf("cut: temp output: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-y",
+		"-i", srcPath,
+		"-ss", fmt.Sprintf("%.3f", span.Start),
+		"-to", fmt.Sprintf("%.3f", span.End),
+		"-vn",
+		"-ac", "1",
+		"-ar", "44100",
+		"-c:a", "libmp3lame",
+		"-b:a", "96k",
+		tmpPath,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("cut: clip mp3: %w (%s)", err, truncate(stderr.String(), 200))
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("cut: rename: %w", err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
 func escapeConcatPath(p string) string {
 	return strings.ReplaceAll(p, "'", "'\\''")
 }

@@ -158,6 +158,128 @@ func (c *Client) AbbreviatedSummary(ctx context.Context, model, keptText string)
 	return c.Chat(ctx, model, messages, 700)
 }
 
+// ClipChoice is one contiguous sentence range selected for a clip.
+type ClipChoice struct {
+	First  int    `json:"first"`
+	Last   int    `json:"last"`
+	Reason string `json:"reason"`
+}
+
+// ClipVerdict is the verification result for a candidate clip range.
+type ClipVerdict struct {
+	Match    bool   `json:"match"`
+	First    int    `json:"first"`
+	Last     int    `json:"last"`
+	Reason   string `json:"reason"`
+	HasRange bool   `json:"-"`
+}
+
+// ChooseClipRange asks the local model to select one contiguous sentence range.
+func (c *Client) ChooseClipRange(ctx context.Context, model, query string, sentences []Sentence, maxDurationS float64, anchorFirst, anchorLast int, hasAnchor bool) (ClipChoice, error) {
+	if len(sentences) == 0 {
+		return ClipChoice{}, fmt.Errorf("summarizer: no sentences to choose from")
+	}
+	var lines strings.Builder
+	for _, s := range sentences {
+		fmt.Fprintf(&lines, "%03d %.2f-%.2f | %s\n", s.Index, s.Start, s.End, s.Text)
+	}
+	hint := "No lexical anchor was found."
+	if hasAnchor {
+		hint = fmt.Sprintf("A lexical quote check suggested sentences %d through %d. Treat that as a hint, not a final answer.", anchorFirst, anchorLast)
+	}
+	capNote := "There is no duration cap."
+	if maxDurationS > 0 {
+		capNote = fmt.Sprintf("Prefer a clip no longer than about %.0f seconds when the match still fits.", maxDurationS)
+	}
+	messages := []Message{
+		{Role: "system", Content: "Return JSON only. No markdown."},
+		{Role: "user", Content: "Choose the smallest contiguous range of timed sentences that matches the request.\n" +
+			"If one sentence contains the requested quote or claim, return that one sentence.\n" +
+			"Do not include setup, introductions, examples, or later restatements.\n" +
+			"Add a neighboring sentence only when the matching sentence is incomplete without it.\n" +
+			"Return a JSON object with keys: first, last, reason.\n" +
+			"first and last are sentence numbers from the list.\n" +
+			"reason must be one short plain sentence.\n" +
+			capNote + "\n" + hint + "\n\nREQUEST:\n" + query + "\n\nSENTENCES:\n" + lines.String()},
+	}
+	raw, err := c.Chat(ctx, model, messages, 400)
+	if err != nil {
+		return ClipChoice{}, err
+	}
+	return ParseClipChoice(raw)
+}
+
+// VerifyClipRange asks the local model to check relevance and refine boundaries.
+func (c *Client) VerifyClipRange(ctx context.Context, model, query string, sentences []Sentence, first, last int) (ClipVerdict, error) {
+	if len(sentences) == 0 {
+		return ClipVerdict{}, fmt.Errorf("summarizer: no sentences to verify")
+	}
+	var lines strings.Builder
+	for _, s := range sentences {
+		fmt.Fprintf(&lines, "%03d %.2f-%.2f | %s\n", s.Index, s.Start, s.End, s.Text)
+	}
+	messages := []Message{
+		{Role: "system", Content: "Return JSON only. No markdown."},
+		{Role: "user", Content: "Check whether this candidate clip matches the request.\n" +
+			"The candidate currently covers sentences " + fmt.Sprintf("%d through %d", first, last) + ".\n" +
+			"Return a JSON object with keys: match, first, last, reason.\n" +
+			"match is true only when the candidate is about the request.\n" +
+			"Shrink first and last to the smallest span that still matches the request.\n" +
+			"Remove setup, introductions, examples, and later restatements.\n" +
+			"Keep a neighboring sentence only when the matching sentence is incomplete without it.\n" +
+			"The kept span must still start and end on complete sentences.\n" +
+			"reason must be one short plain sentence.\n\nREQUEST:\n" + query + "\n\nSENTENCES:\n" + lines.String()},
+	}
+	raw, err := c.Chat(ctx, model, messages, 400)
+	if err != nil {
+		return ClipVerdict{}, err
+	}
+	return ParseClipVerdict(raw)
+}
+
+// ParseClipChoice extracts a clip selection from model JSON.
+func ParseClipChoice(raw string) (ClipChoice, error) {
+	cleaned := stripCodeFence(strings.TrimSpace(raw))
+	snippet, err := extractJSONPayload(cleaned)
+	if err != nil {
+		return ClipChoice{}, fmt.Errorf("summarizer: parse clip choice: %w", err)
+	}
+	var choice ClipChoice
+	if err := json.Unmarshal([]byte(snippet), &choice); err != nil {
+		return ClipChoice{}, fmt.Errorf("summarizer: decode clip choice: %w", err)
+	}
+	choice.Reason = strings.TrimSpace(choice.Reason)
+	return choice, nil
+}
+
+// ParseClipVerdict extracts a verification result from model JSON.
+func ParseClipVerdict(raw string) (ClipVerdict, error) {
+	cleaned := stripCodeFence(strings.TrimSpace(raw))
+	snippet, err := extractJSONPayload(cleaned)
+	if err != nil {
+		return ClipVerdict{}, fmt.Errorf("summarizer: parse clip verdict: %w", err)
+	}
+	var fields struct {
+		Match  *bool  `json:"match"`
+		First  *int   `json:"first"`
+		Last   *int   `json:"last"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(snippet), &fields); err != nil {
+		return ClipVerdict{}, fmt.Errorf("summarizer: decode clip verdict: %w", err)
+	}
+	if fields.Match == nil {
+		return ClipVerdict{}, fmt.Errorf("summarizer: clip verdict missing match")
+	}
+	v := ClipVerdict{Match: *fields.Match, Reason: strings.TrimSpace(fields.Reason)}
+	if fields.First != nil && fields.Last != nil {
+		v.First = *fields.First
+		v.Last = *fields.Last
+		v.HasRange = true
+	}
+	return v, nil
+}
+
 // Chat sends one chat-completions request with thinking disabled.
 func (c *Client) Chat(ctx context.Context, model string, messages []Message, maxTokens int) (string, error) {
 	if strings.TrimSpace(c.BaseURL) == "" {

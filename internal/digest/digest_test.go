@@ -372,3 +372,43 @@ func TestAudioStoreCleanupAfter30Minutes(t *testing.T) {
 		t.Fatalf("expected fresh MP3 kept, stat err=%v", err)
 	}
 }
+
+func TestAudioStoreNestedCleanupAndLookupPath(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewAudioStore(dir, 30*time.Minute)
+	store.Now = func() time.Time { return now }
+
+	nestedDir := filepath.Join(dir, "example-podcast", "episode-42")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	clipPath := filepath.Join(nestedDir, "example-podcast-episode-42-quote-12345678.mp3")
+	if err := os.WriteFile(clipPath, []byte("mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	freshTime := now.Add(-5 * time.Minute)
+	if err := os.Chtimes(clipPath, freshTime, freshTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _, ok := store.LookupPath(clipPath); !ok || got != clipPath {
+		t.Fatalf("LookupPath fresh: got=%q ok=%v", got, ok)
+	}
+	// Paths outside Dir must be rejected.
+	outside := filepath.Join(t.TempDir(), "other.mp3")
+	_ = os.WriteFile(outside, []byte("mp3"), 0o600)
+	if _, _, ok := store.LookupPath(outside); ok {
+		t.Fatal("expected LookupPath to reject outside path")
+	}
+
+	// Expire and clean up nested file + empty parent directories.
+	now = now.Add(35 * time.Minute)
+	removed, err := store.CleanupExpired()
+	if err != nil || removed != 1 {
+		t.Fatalf("CleanupExpired removed=%d err=%v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "example-podcast")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent directory pruned, stat err=%v", err)
+	}
+}
