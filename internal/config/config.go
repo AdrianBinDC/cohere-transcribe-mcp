@@ -35,7 +35,7 @@ type Config struct {
 // Load reads configuration from environment variables with safe defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		Listen:                getenv("MCP_LISTEN", ":8084"),
+		Listen:                getenv("MCP_LISTEN", "127.0.0.1:8084"),
 		BaseURL:               strings.TrimRight(getenv("COHERE_BASE_URL", "http://127.0.0.1:8011"), "/"),
 		Model:                 getenv("COHERE_MODEL", "cohere-nano"),
 		AudioRoot:             getenv("MCP_AUDIO_ROOT", ""),

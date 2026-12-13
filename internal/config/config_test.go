@@ -7,7 +7,7 @@ import (
 )
 
 func TestLoadDefaults(t *testing.T) {
-	t.Setenv("MCP_LISTEN", ":8084")
+	t.Setenv("MCP_LISTEN", "")
 	t.Setenv("COHERE_BASE_URL", "http://127.0.0.1:8011")
 	t.Setenv("COHERE_MODEL", "cohere-nano")
 	t.Setenv("MCP_MAX_IN_FLIGHT", "8")
@@ -31,7 +31,7 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.AllowedOrigins) != 0 {
 		t.Fatalf("AllowedOrigins=%v", cfg.AllowedOrigins)
 	}
-	if cfg.Listen != ":8084" {
+	if cfg.Listen != "127.0.0.1:8084" {
 		t.Fatalf("Listen=%q", cfg.Listen)
 	}
 	if cfg.BaseURL != "http://127.0.0.1:8011" {
