@@ -39,18 +39,11 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestMCPToolListMetadata(t *testing.T) {
-	cfg := config.Config{
-		Listen:                ":0",
-		Model:                 "cohere-nano",
-		BaseURL:               "http://asr:8000",
-		MaxInFlight:           1,
-		HTTPTimeout:           time.Minute,
-		SummarizerBaseURL:     "http://127.0.0.1:8000",
-		DigestAudioDir:        t.TempDir(),
-		DigestAudioTTLMinutes: 30,
-	}
-	s := New(cfg, slog.Default())
+// TestMCPToolsListLegacyCompat intentionally omits MCP-Protocol-Version / Mcp-Method
+// and request _meta. Kept as a regression check that older clients still get tool
+// metadata; prefer TestMCPProtocol20260728 for header/meta conformance.
+func TestMCPToolsListLegacyCompat(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
 
 	rpc := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(rpc))
@@ -169,6 +162,23 @@ func testServerConfig(t *testing.T) config.Config {
 	}
 }
 
+func mcpRPC(t *testing.T, id int, method string, params map[string]any) []byte {
+	t.Helper()
+	if params == nil {
+		params = mcpMetaParams(nil)
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
 func postMCP(t *testing.T, h http.Handler, body []byte, method, name string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
@@ -184,6 +194,125 @@ func postMCP(t *testing.T, h http.Handler, body []byte, method, name string) *ht
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
+}
+
+// TestMCPProtocol20260728 covers Streamable HTTP 2026-07-28 request metadata:
+// protocol headers, params._meta, resultType, and header-mismatch rejection.
+func TestMCPProtocol20260728(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
+	h := s.Handler()
+
+	t.Run("discover", func(t *testing.T) {
+		rr := postMCP(t, h, mcpRPC(t, 1, "server/discover", nil), "server/discover", "")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var resp struct {
+			Result struct {
+				ResultType        string         `json:"resultType"`
+				SupportedVersions []string       `json:"supportedVersions"`
+				TTLMs             int            `json:"ttlMs"`
+				Meta              map[string]any `json:"_meta"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("json: %v body=%s", err, rr.Body.String())
+		}
+		if resp.Error != nil {
+			t.Fatalf("error: %+v", resp.Error)
+		}
+		if resp.Result.ResultType != "complete" {
+			t.Fatalf("resultType=%q want complete", resp.Result.ResultType)
+		}
+		if resp.Result.TTLMs <= 0 {
+			t.Fatalf("ttlMs=%d want > 0", resp.Result.TTLMs)
+		}
+		foundVersion := false
+		for _, v := range resp.Result.SupportedVersions {
+			if v == "2026-07-28" {
+				foundVersion = true
+				break
+			}
+		}
+		if !foundVersion {
+			t.Fatalf("supportedVersions missing 2026-07-28: %#v", resp.Result.SupportedVersions)
+		}
+		info, _ := resp.Result.Meta["io.modelcontextprotocol/serverInfo"].(map[string]any)
+		if name, _ := info["name"].(string); name != "cohere-transcribe-mcp" {
+			t.Fatalf("serverInfo.name=%v body=%s", info["name"], rr.Body.String())
+		}
+	})
+
+	t.Run("tools_list", func(t *testing.T) {
+		rr := postMCP(t, h, mcpRPC(t, 2, "tools/list", nil), "tools/list", "")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var resp struct {
+			Result struct {
+				ResultType string `json:"resultType"`
+				TTLMs      int    `json:"ttlMs"`
+				Tools      []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("json: %v body=%s", err, rr.Body.String())
+		}
+		if resp.Error != nil {
+			t.Fatalf("error: %+v", resp.Error)
+		}
+		if resp.Result.ResultType != "complete" {
+			t.Fatalf("resultType=%q want complete", resp.Result.ResultType)
+		}
+		if resp.Result.TTLMs <= 0 {
+			t.Fatalf("ttlMs=%d want > 0", resp.Result.TTLMs)
+		}
+		found := map[string]bool{}
+		for _, tool := range resp.Result.Tools {
+			found[tool.Name] = true
+		}
+		for _, want := range []string{"transcribe", "captions", "digest", "clip", "lookup"} {
+			if !found[want] {
+				t.Fatalf("missing tool %q in %#v", want, resp.Result.Tools)
+			}
+		}
+	})
+
+	t.Run("header_mismatch", func(t *testing.T) {
+		// Body says tools/list; Mcp-Method says tools/call → -32020.
+		rr := postMCP(t, h, mcpRPC(t, 3, "tools/list", nil), "tools/call", "lookup")
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d want 400 body=%s", rr.Code, rr.Body.String())
+		}
+		var resp struct {
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("json: %v body=%s", err, rr.Body.String())
+		}
+		if resp.Error == nil {
+			t.Fatalf("expected JSON-RPC error, body=%s", rr.Body.String())
+		}
+		if resp.Error.Code != -32020 {
+			t.Fatalf("error code=%d want -32020 body=%s", resp.Error.Code, rr.Body.String())
+		}
+		if !strings.Contains(resp.Error.Message, "Mcp-Method") {
+			t.Fatalf("error message=%q want Mcp-Method mismatch", resp.Error.Message)
+		}
+	})
 }
 
 func TestMCPDiscoverSkillsExtension(t *testing.T) {
