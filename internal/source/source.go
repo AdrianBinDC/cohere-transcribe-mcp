@@ -64,17 +64,15 @@ func resolvePath(source string, opt Options) (*Resolved, error) {
 	if err != nil {
 		return nil, fmt.Errorf("path: %w", err)
 	}
+	target := abs
 	if opt.AudioRoot != "" {
-		root, err := filepath.Abs(opt.AudioRoot)
+		confined, err := confinePath(opt.AudioRoot, abs)
 		if err != nil {
-			return nil, fmt.Errorf("path: AUDIO_ROOT: %w", err)
+			return nil, err
 		}
-		rel, err := filepath.Rel(root, abs)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			return nil, fmt.Errorf("%w: %s", ErrPathDenied, abs)
-		}
+		target = confined
 	}
-	st, err := os.Stat(abs)
+	st, err := os.Stat(target)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrSourceNotFound, abs)
@@ -89,11 +87,92 @@ func resolvePath(source string, opt Options) (*Resolved, error) {
 		return nil, fmt.Errorf("path: file is %d bytes; max is %d MB", st.Size(), opt.MaxFileSizeMB)
 	}
 	return &Resolved{
-		Path:       abs,
+		Path:       target,
 		Cleanup:    func() {},
 		SourceKind: "path",
 		Bytes:      st.Size(),
 	}, nil
+}
+
+func confinePath(audioRoot, abs string) (string, error) {
+	rootAbs, err := filepath.Abs(audioRoot)
+	if err != nil {
+		return "", fmt.Errorf("path: AUDIO_ROOT: %w", err)
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("path: AUDIO_ROOT: %w", err)
+	}
+	// Reject lexically outside paths before touching the target on disk so
+	// missing files outside MCP_AUDIO_ROOT never leak existence via ErrSourceNotFound.
+	if !isWithinRoot(rootAbs, abs) && !isWithinRoot(rootReal, abs) {
+		return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if escapedViaSymlink(rootReal, abs) {
+				return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+			}
+			return "", fmt.Errorf("%w: %s", ErrSourceNotFound, abs)
+		}
+		return "", fmt.Errorf("path: %s: %w", abs, err)
+	}
+	if !isWithinRoot(rootReal, realPath) {
+		return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+	}
+	return realPath, nil
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func escapedViaSymlink(rootReal, abs string) bool {
+	cur := abs
+	for range 40 {
+		if ancReal, ok := deepestExistingReal(cur); ok && !isWithinRoot(rootReal, ancReal) {
+			return true
+		}
+		info, err := os.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return true
+		}
+		if !filepath.IsAbs(target) {
+			dirReal, derr := filepath.EvalSymlinks(filepath.Dir(cur))
+			if derr != nil {
+				return true
+			}
+			target = filepath.Join(dirReal, target)
+		}
+		cur = filepath.Clean(target)
+		if !isWithinRoot(rootReal, cur) {
+			return true
+		}
+	}
+	return true
+}
+
+func deepestExistingReal(p string) (string, bool) {
+	cur := filepath.Dir(p)
+	for {
+		if realPath, err := filepath.EvalSymlinks(cur); err == nil {
+			return realPath, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
 }
 
 func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error) {
