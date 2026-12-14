@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -564,4 +567,297 @@ func TestDigestEndToEndCacheReuseAndMP3Expiry(t *testing.T) {
 	if asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 2 {
 		t.Fatalf("rebuild counts: asr=%d sum=%d cut=%d", asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
 	}
+}
+
+func TestVerboseFilesParallel(t *testing.T) {
+	var inflight atomic.Int32
+	var peak atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inflight.Add(1)
+		defer inflight.Add(-1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, fh, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		idxStr := strings.TrimSuffix(strings.TrimPrefix(fh.Filename, "part-"), ".wav")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "chunk-" + idxStr,
+			"duration": 10.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "w" + idxStr, "start": 1.0, "end": 2.0},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	files := make([]string, 4)
+	for i := range files {
+		p := filepath.Join(dir, "part-"+strconv.Itoa(i)+".wav")
+		if err := os.WriteFile(p, []byte("RIFF"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files[i] = p
+	}
+
+	cfg := config.Config{
+		BaseURL:     srv.URL,
+		Model:       "cohere-nano",
+		MaxInFlight: 4,
+		HTTPTimeout: time.Minute,
+	}
+	svc := New(cfg, slog.Default(), nil)
+	svc.client.HTTPClient = srv.Client()
+
+	var progressMsgs []string
+	var progressMu sync.Mutex
+	start := time.Now()
+	res, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, func(done, total float64, message string) {
+		progressMu.Lock()
+		progressMsgs = append(progressMsgs, message)
+		progressMu.Unlock()
+		if total != 4 {
+			t.Errorf("progress total=%v want 4", total)
+		}
+		if done < 1 || done > 4 {
+			t.Errorf("progress done=%v out of range", done)
+		}
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() < 2 || peak.Load() > 4 {
+		t.Fatalf("peak=%d want [2,4]", peak.Load())
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("too slow for parallel chunks: %v (peak=%d)", elapsed, peak.Load())
+	}
+	if res.Text != "chunk-0 chunk-1 chunk-2 chunk-3" {
+		t.Fatalf("text=%q", res.Text)
+	}
+	if len(res.Words) != 4 {
+		t.Fatalf("words=%d want 4", len(res.Words))
+	}
+	for i, w := range res.Words {
+		wantWord := fmt.Sprintf("w%d", i)
+		wantStart := float64(i)*10.0 + 1.0
+		wantEnd := float64(i)*10.0 + 2.0
+		if w.Word != wantWord || math.Abs(w.Start-wantStart) > 1e-6 || math.Abs(w.End-wantEnd) > 1e-6 {
+			t.Fatalf("word[%d]=%+v want %s [%.1f, %.1f]", i, w, wantWord, wantStart, wantEnd)
+		}
+	}
+	if svc.inflight.Load() != 0 {
+		t.Fatalf("inflight=%d want 0", svc.inflight.Load())
+	}
+	progressMu.Lock()
+	defer progressMu.Unlock()
+	if len(progressMsgs) != 4 {
+		t.Fatalf("progress events=%d want 4: %#v", len(progressMsgs), progressMsgs)
+	}
+}
+
+func TestVerboseFilesEnforcesSemaphore(t *testing.T) {
+	var inflight atomic.Int32
+	var peak atomic.Int32
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		n := inflight.Add(1)
+		defer inflight.Add(-1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "ok",
+			"duration": 1.0,
+			"words":    []map[string]any{{"word": "ok", "start": 0.1, "end": 0.5}},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	files := make([]string, 4)
+	for i := range files {
+		p := filepath.Join(dir, "part-"+strconv.Itoa(i)+".wav")
+		if err := os.WriteFile(p, []byte("RIFF"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files[i] = p
+	}
+
+	cfg := config.Config{
+		BaseURL:     srv.URL,
+		Model:       "cohere-nano",
+		MaxInFlight: 2,
+		HTTPTimeout: time.Minute,
+	}
+	svc := New(cfg, slog.Default(), nil)
+	svc.client.HTTPClient = srv.Client()
+
+	if _, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() > 2 || peak.Load() < 1 {
+		t.Fatalf("peak=%d want [1,2]", peak.Load())
+	}
+	if svc.inflight.Load() != 0 {
+		t.Fatalf("inflight=%d want 0", svc.inflight.Load())
+	}
+
+	// Single-file call must also respect pre-filled s.sem.
+	hitsBefore := hits.Load()
+	svc1 := New(config.Config{
+		BaseURL:     srv.URL,
+		Model:       "cohere-nano",
+		MaxInFlight: 1,
+		HTTPTimeout: time.Minute,
+	}, slog.Default(), nil)
+	svc1.client.HTTPClient = srv.Client()
+	svc1.sem <- struct{}{}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc1.verboseFiles(context.Background(), files[:1], "cohere-nano", "", "", nil, nil)
+		done <- err
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	if hits.Load() != hitsBefore {
+		t.Fatalf("expected single-file call to block on s.sem, got hits=%d before=%d", hits.Load(), hitsBefore)
+	}
+	<-svc1.sem
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != hitsBefore+1 {
+		t.Fatalf("expected upstream hit after releasing s.sem, got hits=%d before=%d", hits.Load(), hitsBefore)
+	}
+	if svc1.inflight.Load() != 0 {
+		t.Fatalf("svc1 inflight=%d want 0", svc1.inflight.Load())
+	}
+}
+
+func TestVerboseFilesCancel(t *testing.T) {
+	t.Run("caller_cancel", func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{}, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			http.Error(w, "canceled", http.StatusRequestTimeout)
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		dir := t.TempDir()
+		files := make([]string, 4)
+		for i := range files {
+			p := filepath.Join(dir, "part-"+strconv.Itoa(i)+".wav")
+			if err := os.WriteFile(p, []byte("RIFF"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			files[i] = p
+		}
+
+		svc := New(config.Config{
+			BaseURL:     srv.URL,
+			Model:       "cohere-nano",
+			MaxInFlight: 2,
+			HTTPTimeout: time.Minute,
+		}, slog.Default(), nil)
+		svc.client.HTTPClient = srv.Client()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.verboseFiles(ctx, files, "cohere-nano", "", "", nil, nil)
+			done <- err
+		}()
+
+		<-started
+		cancel()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error on cancel")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("verboseFiles did not return promptly after cancel")
+		}
+		if svc.inflight.Load() != 0 {
+			t.Fatalf("inflight=%d want 0", svc.inflight.Load())
+		}
+	})
+
+	t.Run("chunk_failure_cancels_siblings", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseMultipartForm(1 << 20)
+			_, fh, err := r.FormFile("file")
+			if err == nil && fh.Filename == "part-0.wav" {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			http.Error(w, "canceled", http.StatusRequestTimeout)
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		dir := t.TempDir()
+		files := make([]string, 4)
+		for i := range files {
+			p := filepath.Join(dir, "part-"+strconv.Itoa(i)+".wav")
+			if err := os.WriteFile(p, []byte("RIFF"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			files[i] = p
+		}
+
+		svc := New(config.Config{
+			BaseURL:     srv.URL,
+			Model:       "cohere-nano",
+			MaxInFlight: 4,
+			HTTPTimeout: time.Minute,
+		}, slog.Default(), nil)
+		svc.client.HTTPClient = srv.Client()
+
+		start := time.Now()
+		_, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil)
+		if err == nil {
+			t.Fatal("expected error when chunk fails")
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("took too long to cancel siblings: %v", time.Since(start))
+		}
+		if svc.inflight.Load() != 0 {
+			t.Fatalf("inflight=%d want 0", svc.inflight.Load())
+		}
+	})
 }
