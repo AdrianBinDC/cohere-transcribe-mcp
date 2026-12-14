@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -322,12 +323,20 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	if model == "" {
 		model = s.cfg.Model
 	}
+	s.log.Info("digest start",
+		"request_id", requestID,
+		"has_source", strings.TrimSpace(req.Source) != "",
+		"has_content_hash", strings.TrimSpace(req.ContentHash) != "",
+		"model", model,
+	)
+	dlStart := time.Now()
 	prep, err := s.prepareSource(ctx, "digest", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("digest", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
 	defer prep.Cleanup()
+	downloadMS := time.Since(dlStart).Milliseconds()
 
 	contentHash := prep.contentHash
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
@@ -371,13 +380,28 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		s.recordMetadata(ctx, prep.resolved, prep.sourceHint, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
 	}
 	sourceKind, host, _ := prep.SourceInfo()
+	if host == "" && prep.meta.SourceURL != "" {
+		if u, perr := url.Parse(prep.meta.SourceURL); perr == nil {
+			host = u.Host
+		}
+	}
 	s.log.Info("digest done",
 		"request_id", requestID,
+		"content_hash", shortHash(contentHash),
 		"source_kind", sourceKind,
 		"host", host,
 		"orig_duration_s", out.OriginalDurationSeconds,
 		"abbrev_duration_s", out.AbbreviatedDurationSeconds,
 		"keep_ranges", len(out.KeepRanges),
+		"download_ms", downloadMS,
+		"asr_ms", out.Timings.ASRMs,
+		"full_summary_ms", out.Timings.FullSummaryMs,
+		"keep_ranges_ms", out.Timings.KeepRangesMs,
+		"silence_ms", out.Timings.SilenceMs,
+		"audio_cut_ms", out.Timings.AudioCutMs,
+		"abbrev_summary_ms", out.Timings.AbbrevMs,
+		"transcript_cache_hit", out.CacheHits.Transcript,
+		"words_cache_hit", out.CacheHits.Words,
 		"audio_cache_hit", out.CacheHits.Audio,
 		"summary_cache_hit", out.CacheHits.FullSummary,
 		"total_ms", time.Since(start).Milliseconds(),
@@ -393,6 +417,13 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	if model == "" {
 		model = s.cfg.Model
 	}
+	s.log.Info("clip start",
+		"request_id", requestID,
+		"has_source", strings.TrimSpace(req.Source) != "",
+		"has_content_hash", strings.TrimSpace(req.ContentHash) != "",
+		"has_query", strings.TrimSpace(req.Query) != "",
+		"model", model,
+	)
 	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 	prep, err := s.prepareSource(ctx, "clip", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
@@ -474,27 +505,46 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 
 // Lookup searches stored audio metadata records and returns cache status for each match.
 func (s *Service) Lookup(ctx context.Context, q MetadataQuery) (*LookupResult, error) {
+	start := time.Now()
 	ms, ok := s.store.(MetadataStore)
 	if !ok || ms == nil {
 		return nil, ErrMetadataDisabled
 	}
 	matches, err := ms.SearchMetadata(ctx, q)
 	if err != nil {
+		s.log.Error("lookup", "duration_ms", time.Since(start).Milliseconds(), "err", err)
 		return nil, err
 	}
+	s.log.Info("lookup",
+		"matches", len(matches),
+		"duration_ms", time.Since(start).Milliseconds(),
+		"has_source", strings.TrimSpace(q.Source) != "",
+		"has_content_hash", strings.TrimSpace(q.ContentHash) != "",
+		"has_podcast", strings.TrimSpace(q.Podcast) != "",
+		"has_episode", strings.TrimSpace(q.Episode) != "",
+		"has_query", strings.TrimSpace(q.Query) != "",
+	)
 	return &LookupResult{Count: len(matches), Matches: matches}, nil
 }
 
 // Captions returns SRT and VTT for one source or cached content_hash, reusing cached word timestamps.
 func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportResult, error) {
 	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
+	start := time.Now()
 	model := req.Model
 	if model == "" {
 		model = s.cfg.Model
 	}
+	s.log.Info("captions start",
+		"request_id", requestID,
+		"has_source", strings.TrimSpace(req.Source) != "",
+		"has_content_hash", strings.TrimSpace(req.ContentHash) != "",
+		"model", model,
+	)
 	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 	prep, err := s.prepareSource(ctx, "captions", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
+		s.log.Error("captions", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
 	defer prep.Cleanup()
@@ -502,7 +552,7 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 	contentHash := prep.contentHash
 	key := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 
-	return captions.Export(ctx, captions.ExportRequest{
+	out, err := captions.Export(ctx, captions.ExportRequest{
 		Path:           prep.ImmediatePath(),
 		ContentHash:    contentHash,
 		Key:            key,
@@ -513,6 +563,17 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 		From:           lazyWordSource{svc: s, prep: prep, onProgress: req.OnProgress},
 		Progress:       captions.Progress(req.OnProgress),
 	})
+	if err != nil {
+		s.log.Error("captions", "request_id", requestID, "err", err)
+		return nil, err
+	}
+	s.log.Info("captions done",
+		"request_id", requestID,
+		"content_hash", shortHash(contentHash),
+		"cache_hit", out.CacheHit,
+		"total_ms", time.Since(start).Milliseconds(),
+	)
+	return out, nil
 }
 
 // Run executes one transcription job.

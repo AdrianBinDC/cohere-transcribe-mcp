@@ -103,7 +103,7 @@ func (c *Client) FullSummary(ctx context.Context, model, transcript string) (str
 				transcript,
 		},
 	}
-	return c.Chat(ctx, model, messages, 900)
+	return c.Chat(ctx, model, messages, 2048)
 }
 
 // ChooseKeepRanges asks the summarizer to select timed sentences to keep for a tight cut.
@@ -155,7 +155,7 @@ func (c *Client) AbbreviatedSummary(ctx context.Context, model, keptText string)
 				keptText,
 		},
 	}
-	return c.Chat(ctx, model, messages, 700)
+	return c.Chat(ctx, model, messages, 1024)
 }
 
 // ClipChoice is one contiguous sentence range selected for a clip.
