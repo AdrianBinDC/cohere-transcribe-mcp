@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
@@ -229,72 +230,162 @@ func (s *Service) readTags(ctx context.Context, path string) (media.Tags, error)
 	return media.ReadTags(ctx, path)
 }
 
-func (s *Service) resolveClipSource(ctx context.Context, req ClipRequest, requestID string) (*source.Resolved, string, string, AudioMetadata, error) {
-	rawSource := strings.TrimSpace(req.Source)
-	wantHash := strings.TrimSpace(req.ContentHash)
-	if rawSource != "" && wantHash != "" {
-		return nil, "", "", AudioMetadata{}, fmt.Errorf("clip: provide either source or content_hash, not both")
-	}
-	if rawSource == "" && wantHash == "" {
-		return nil, "", "", AudioMetadata{}, fmt.Errorf("clip: provide source or content_hash")
-	}
+type preparedSource struct {
+	svc         *Service
+	tool        string
+	requestID   string
+	contentHash string
+	sourceHint  string
+	podcastHint string
+	episodeHint string
+	meta        AudioMetadata
 
-	opt := source.Options{
-		AudioRoot:        s.cfg.AudioRoot,
-		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
-		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
-	}
-	if rawSource != "" {
-		resolved, err := source.Resolve(ctx, rawSource, opt)
-		if err != nil {
-			return nil, "", "", AudioMetadata{}, err
-		}
-		contentHash, err := hashFile(resolved.Path)
-		if err != nil {
-			resolved.Cleanup()
-			return nil, "", "", AudioMetadata{}, err
-		}
-		meta := s.recordMetadata(ctx, resolved, rawSource, contentHash, 0, req.Podcast, req.Episode)
-		return resolved, rawSource, contentHash, meta, nil
-	}
+	mu       sync.Mutex
+	resolved *source.Resolved
+}
 
-	ms, ok := s.store.(MetadataStore)
-	if !ok || ms == nil {
-		return nil, "", "", AudioMetadata{}, ErrMetadataDisabled
+func (p *preparedSource) ImmediatePath() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.resolved != nil {
+		return p.resolved.Path
 	}
-	meta, found, err := ms.GetMetadata(ctx, wantHash)
+	return ""
+}
+
+func (p *preparedSource) HasResolved() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.resolved != nil
+}
+
+func (p *preparedSource) SourceInfo() (kind, host string, size int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.resolved != nil {
+		return p.resolved.SourceKind, p.resolved.Host, p.resolved.Bytes
+	}
+	if p.meta.SourceURL != "" {
+		return "url", "", 0
+	}
+	if p.meta.SourcePath != "" {
+		return "path", "", 0
+	}
+	return "", "", 0
+}
+
+func (p *preparedSource) Cleanup() {
+	p.mu.Lock()
+	res := p.resolved
+	p.resolved = nil
+	p.mu.Unlock()
+	if res != nil {
+		res.Cleanup()
+	}
+}
+
+func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.resolved != nil {
+		return p.resolved.Path, nil
+	}
+	chosen, kind, err := pickStoredSource(p.meta)
 	if err != nil {
-		return nil, "", "", AudioMetadata{}, err
-	}
-	if !found {
-		return nil, "", "", AudioMetadata{}, fmt.Errorf("%w: %s", ErrMetadataNotFound, wantHash)
-	}
-
-	chosen, kind, err := pickStoredSource(meta)
-	if err != nil {
-		return nil, "", "", AudioMetadata{}, err
+		return "", err
 	}
 	if kind == "url" {
-		s.log.Info("clip decision", "request_id", requestID, "stage", "retrieve", "kind", "url", "content_hash", shortHash(wantHash))
+		p.svc.log.Info(p.tool+" decision", "request_id", p.requestID, "stage", "retrieve", "kind", "url", "content_hash", shortHash(p.contentHash))
 	}
-	resolved, err := source.Resolve(ctx, chosen, opt)
+	resolved, err := source.Resolve(ctx, chosen, source.Options{
+		AudioRoot:        p.svc.cfg.AudioRoot,
+		MaxFileSizeMB:    p.svc.cfg.MaxFileSizeMB,
+		AllowPrivateURLs: p.svc.cfg.AllowPrivateURLs,
+	})
 	if err != nil {
-		return nil, "", "", AudioMetadata{}, err
+		return "", err
 	}
 	actualHash, err := hashFile(resolved.Path)
 	if err != nil {
 		resolved.Cleanup()
-		return nil, "", "", AudioMetadata{}, err
+		return "", err
 	}
-	// DAI guard: never slice cached timestamps against audio whose bytes changed.
-	if actualHash != meta.ContentHash {
+	// DAI guard: never reuse cached timestamps against audio whose bytes changed.
+	if actualHash != p.meta.ContentHash {
 		resolved.Cleanup()
-		return nil, "", "", AudioMetadata{}, fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, shortHash(meta.ContentHash), shortHash(actualHash))
+		return "", fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, shortHash(p.meta.ContentHash), shortHash(actualHash))
 	}
-	if strings.TrimSpace(req.Podcast) != "" || strings.TrimSpace(req.Episode) != "" {
-		meta = s.recordMetadata(ctx, resolved, chosen, meta.ContentHash, meta.DurationSeconds, req.Podcast, req.Episode)
+	if strings.TrimSpace(p.podcastHint) != "" || strings.TrimSpace(p.episodeHint) != "" {
+		p.meta = p.svc.recordMetadata(ctx, resolved, chosen, p.meta.ContentHash, p.meta.DurationSeconds, p.podcastHint, p.episodeHint)
 	}
-	return resolved, chosen, meta.ContentHash, meta, nil
+	p.resolved = resolved
+	p.sourceHint = chosen
+	return resolved.Path, nil
+}
+
+func (s *Service) prepareSource(ctx context.Context, tool, rawSource, wantHash, podcast, episode, requestID string) (*preparedSource, error) {
+	rawSource = strings.TrimSpace(rawSource)
+	wantHash = strings.TrimSpace(wantHash)
+	if rawSource != "" && wantHash != "" {
+		return nil, fmt.Errorf("%s: provide either source or content_hash, not both", tool)
+	}
+	if rawSource == "" && wantHash == "" {
+		return nil, fmt.Errorf("%s: provide source or content_hash", tool)
+	}
+
+	if rawSource != "" {
+		resolved, err := source.Resolve(ctx, rawSource, source.Options{
+			AudioRoot:        s.cfg.AudioRoot,
+			MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
+			AllowPrivateURLs: s.cfg.AllowPrivateURLs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		contentHash, err := hashFile(resolved.Path)
+		if err != nil {
+			resolved.Cleanup()
+			return nil, err
+		}
+		meta := s.recordMetadata(ctx, resolved, rawSource, contentHash, 0, podcast, episode)
+		return &preparedSource{
+			svc:         s,
+			tool:        tool,
+			requestID:   requestID,
+			contentHash: contentHash,
+			sourceHint:  rawSource,
+			podcastHint: podcast,
+			episodeHint: episode,
+			meta:        meta,
+			resolved:    resolved,
+		}, nil
+	}
+
+	ms, ok := s.store.(MetadataStore)
+	if !ok || ms == nil {
+		return nil, ErrMetadataDisabled
+	}
+	meta, found, err := ms.GetMetadata(ctx, wantHash)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: %s", ErrMetadataNotFound, wantHash)
+	}
+	sourceHint := meta.SourceURL
+	if sourceHint == "" {
+		sourceHint = meta.SourcePath
+	}
+	return &preparedSource{
+		svc:         s,
+		tool:        tool,
+		requestID:   requestID,
+		contentHash: meta.ContentHash,
+		sourceHint:  sourceHint,
+		podcastHint: podcast,
+		episodeHint: episode,
+		meta:        meta,
+	}, nil
 }
 
 func pickStoredSource(meta AudioMetadata) (string, string, error) {

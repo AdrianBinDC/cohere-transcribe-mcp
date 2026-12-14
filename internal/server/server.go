@@ -36,7 +36,8 @@ type Server struct {
 }
 
 type transcribeArgs struct {
-	Source         string `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Source         string `json:"source,omitempty" jsonschema:"local file path or audio URL (redirects followed); omit when content_hash is set"`
+	ContentHash    string `json:"content_hash,omitempty" jsonschema:"cached audio SHA-256 from lookup or a prior tool result; serves cache hits without re-downloading"`
 	Model          string `json:"model,omitempty" jsonschema:"upstream model id (default cohere-nano)"`
 	Language       string `json:"language,omitempty" jsonschema:"optional ISO language code or auto"`
 	TranscriptMode string `json:"transcript_mode,omitempty" jsonschema:"verbatim (default) or clean"`
@@ -63,7 +64,8 @@ type clipArgs struct {
 }
 
 type digestArgs struct {
-	Source          string `json:"source" jsonschema:"local file path or audio URL (redirects followed)"`
+	Source          string `json:"source,omitempty" jsonschema:"local file path or audio URL (redirects followed); omit when content_hash is set"`
+	ContentHash     string `json:"content_hash,omitempty" jsonschema:"cached audio SHA-256 from lookup or a prior tool result; serves cache hits without re-downloading"`
 	Podcast         string `json:"podcast,omitempty" jsonschema:"optional show or podcast name stored for lookup"`
 	Episode         string `json:"episode,omitempty" jsonschema:"optional episode title stored for lookup"`
 	Model           string `json:"model,omitempty" jsonschema:"upstream ASR model id (default cohere-nano)"`
@@ -128,28 +130,28 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Title:       "Transcribe audio",
 		Name:        "transcribe",
-		Description: "Transcribe audio from a local path or URL via Cohere Transcribe. Returns raw transcript text plus duration. Does not summarize.",
+		Description: "Transcribe audio from a local path, URL, or cached content_hash via Cohere Transcribe. Returns raw transcript text, duration, and content_hash. Does not summarize.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(true)},
 	}, s.handleTranscribe)
 	// readOnly: cache timestamps only; openWorld: same audio source as transcribe.
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Title:       "Build captions",
 		Name:        "captions",
-		Description: "Build SRT and WebVTT captions from word timestamps. Reuses cached timestamps when present. Does not change transcribe.",
+		Description: "Build SRT and WebVTT captions from word timestamps by source or cached content_hash. Reuses cached timestamps when present without re-downloading. Does not change transcribe.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(true)},
 	}, s.handleCaptions)
 	// Writes a short-lived clip MP3; idempotent when clip/audio cache keys match; not destructive.
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Title:       "Extract audio clip",
 		Name:        "clip",
-		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording by source or cached content_hash. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, and the chosen times.",
+		Description: "Extract one short-lived (30m) speech MP3 from a transcribed recording by source or cached content_hash. Use query to locate and verify a quote or topic, or start_seconds and end_seconds for an explicit range. Returns a file path, clip text, content_hash, and the chosen times.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, IdempotentHint: true, OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 	}, s.handleClip)
 	// Writes a short-lived digest MP3; idempotent when cache keys match; not destructive.
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Title:       "Digest audio",
 		Name:        "digest",
-		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days. Does not run on transcribe.",
+		Description: "Build a full summary, an abbreviated summary, and a short-lived (30m) MP3 with ads and filler removed from a source or cached content_hash. Reuses cached transcripts, word timestamps, summaries, and keep ranges for 30 days without re-downloading on cache hits. Does not run on transcribe.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, IdempotentHint: true, OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 	}, s.handleDigest)
 	// readOnly: SQLite metadata search only; closed world (no network IO).
@@ -247,6 +249,7 @@ func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args 
 func (s *Server) handleDigest(ctx context.Context, req *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, *digest.Result, error) {
 	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
 		Source:          args.Source,
+		ContentHash:     args.ContentHash,
 		Podcast:         args.Podcast,
 		Episode:         args.Episode,
 		Model:           args.Model,
@@ -270,6 +273,7 @@ func (s *Server) handleDigest(ctx context.Context, req *mcp.CallToolRequest, arg
 func (s *Server) handleCaptions(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *captions.ExportResult, error) {
 	out, err := s.svc.Captions(ctx, transcribe.Request{
 		Source:         args.Source,
+		ContentHash:    args.ContentHash,
 		Model:          args.Model,
 		Language:       args.Language,
 		TranscriptMode: args.TranscriptMode,
@@ -292,6 +296,7 @@ func (s *Server) handleCaptions(ctx context.Context, req *mcp.CallToolRequest, a
 func (s *Server) handleTranscribe(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *transcribe.Result, error) {
 	out, err := s.svc.Run(ctx, transcribe.Request{
 		Source:         args.Source,
+		ContentHash:    args.ContentHash,
 		Model:          args.Model,
 		Language:       args.Language,
 		TranscriptMode: args.TranscriptMode,

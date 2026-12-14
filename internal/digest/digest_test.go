@@ -233,6 +233,9 @@ func TestDigestCacheHitsAndExpiredMP3Rebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Run: %v", err)
 	}
+	if first.ContentHash != "hash-ep-42" {
+		t.Fatalf("expected ContentHash=hash-ep-42, got %q", first.ContentHash)
+	}
 	if first.FullSummary != "Full summary of Episode 42." || first.AbbreviatedSummary != "Short summary of kept claims." {
 		t.Fatalf("unexpected summaries: %+v", first)
 	}

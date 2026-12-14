@@ -19,6 +19,7 @@ type WordSource interface {
 // ExportRequest builds captions for one resolved audio file.
 type ExportRequest struct {
 	Path           string
+	ContentHash    string
 	Key            string
 	Model          string
 	Language       string
@@ -29,10 +30,11 @@ type ExportRequest struct {
 
 // ExportResult is the caption payload returned to callers.
 type ExportResult struct {
-	SRT      string `json:"srt"`
-	VTT      string `json:"vtt"`
-	CueCount int    `json:"cue_count"`
-	CacheHit bool   `json:"cache_hit,omitempty"`
+	SRT         string `json:"srt"`
+	VTT         string `json:"vtt"`
+	CueCount    int    `json:"cue_count"`
+	ContentHash string `json:"content_hash,omitempty"`
+	CacheHit    bool   `json:"cache_hit,omitempty"`
 }
 
 // Export returns SRT and VTT, reusing cached words when present.
@@ -66,9 +68,10 @@ func Export(ctx context.Context, req ExportRequest) (*ExportResult, error) {
 	}
 	cues := Group(words)
 	return &ExportResult{
-		SRT:      SRT(cues),
-		VTT:      VTT(cues),
-		CueCount: len(cues),
-		CacheHit: hit,
+		SRT:         SRT(cues),
+		VTT:         VTT(cues),
+		CueCount:    len(cues),
+		ContentHash: req.ContentHash,
+		CacheHit:    hit,
 	}, nil
 }

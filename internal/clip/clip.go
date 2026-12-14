@@ -87,6 +87,7 @@ type Result struct {
 	ClipText                string    `json:"clip_text"`
 	Reason                  string    `json:"reason"`
 	Verified                bool      `json:"verified"`
+	ContentHash             string    `json:"content_hash,omitempty"`
 	Model                   string    `json:"model"`
 	SummarizerModel         string    `json:"summarizer_model,omitempty"`
 	CacheHits               CacheHits `json:"cache_hits"`
@@ -94,26 +95,28 @@ type Result struct {
 
 // Request bundles inputs and dependencies for one clip execution.
 type Request struct {
-	Path            string
-	SourceHint      string
-	PodcastSlug     string
-	EpisodeSlug     string
-	PodcastHint     string
-	EpisodeHint     string
-	ContentHash     string
-	TranscriptKey   string
-	Model           string
-	Language        string
-	TranscriptMode  string
-	SummarizerModel string
-	Query           string
-	StartSeconds    *float64
-	EndSeconds      *float64
-	MaxDurationS    float64
-	PadBeforeS      float64
-	PadAfterS       float64
-	SnapToSilence   bool
-	RequestID       string
+	Path                 string
+	KnownDurationSeconds float64
+	EnsureAudio          func(ctx context.Context) (string, error)
+	SourceHint           string
+	PodcastSlug          string
+	EpisodeSlug          string
+	PodcastHint          string
+	EpisodeHint          string
+	ContentHash          string
+	TranscriptKey        string
+	Model                string
+	Language             string
+	TranscriptMode       string
+	SummarizerModel      string
+	Query                string
+	StartSeconds         *float64
+	EndSeconds           *float64
+	MaxDurationS         float64
+	PadBeforeS           float64
+	PadAfterS            float64
+	SnapToSilence        bool
+	RequestID            string
 
 	Transcripts digest.TranscriptCache
 	Words       captions.WordCache
@@ -210,13 +213,31 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	} else {
 		selection = fmt.Sprintf("range:%.3f-%.3f", *req.StartSeconds, *req.EndSeconds)
 	}
+	audioSrcPath := strings.TrimSpace(req.Path)
+	ensureAudioPath := func(ctx context.Context) (string, error) {
+		if audioSrcPath != "" {
+			return audioSrcPath, nil
+		}
+		if req.EnsureAudio == nil {
+			return "", fmt.Errorf("clip: missing audio source")
+		}
+		p, aerr := req.EnsureAudio(ctx)
+		if aerr != nil {
+			return "", aerr
+		}
+		audioSrcPath = p
+		return audioSrcPath, nil
+	}
+
 	clipKey := CacheKey(req.ContentHash, req.Model, req.Language, req.TranscriptMode, sumModel, selection, req.MaxDurationS, req.PadBeforeS, req.PadAfterS, req.SnapToSilence)
 	podcastSlug := strings.TrimSpace(req.PodcastSlug)
 	episodeSlug := strings.TrimSpace(req.EpisodeSlug)
 	if podcastSlug == "" || episodeSlug == "" {
 		tags := media.Tags{}
-		if read, err := ops.ReadTags(ctx, req.Path); err == nil {
-			tags = read
+		if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+			if read, err := ops.ReadTags(ctx, srcPath); err == nil {
+				tags = read
+			}
 		}
 		resolvedNames := ResolveEpisodeNames(tags, req.SourceHint, req.PodcastHint, req.EpisodeHint)
 		if podcastSlug == "" {
@@ -240,9 +261,13 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		req.decision("cache", "clip_cache", "miss")
 	}
 
-	origDur := 0.0
-	if p, err := ops.Probe(ctx, req.Path); err == nil && p != nil {
-		origDur = p.DurationS
+	origDur := req.KnownDurationSeconds
+	if !hits.Clip && origDur <= 0 {
+		if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+			if p, err := ops.Probe(ctx, srcPath); err == nil && p != nil {
+				origDur = p.DurationS
+			}
+		}
 	}
 
 	var words []captions.Word
@@ -257,9 +282,9 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	if !hits.Clip {
 		var err error
 		if hasQuery {
-			rec, err = resolveQuery(ctx, req, ops, query, words, &origDur, sumModel)
+			rec, err = resolveQuery(ctx, req, ops, ensureAudioPath, query, words, &origDur, sumModel)
 		} else {
-			rec, err = resolveRange(ctx, req, ops, words, origDur)
+			rec, err = resolveRange(ctx, req, ops, ensureAudioPath, words, origDur)
 		}
 		if err != nil {
 			req.decision("reject", "err", err.Error())
@@ -280,7 +305,11 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		req.decision("audio", "audio_cache", "hit", "audio_path", audioPath)
 	} else {
 		req.decision("audio", "audio_cache", "miss", "rebuild", hits.Clip, "start_seconds", rec.StartSeconds, "end_seconds", rec.EndSeconds)
-		if err := ops.CutMP3(ctx, req.Path, media.Span{Start: rec.StartSeconds, End: rec.EndSeconds}, dest); err != nil {
+		srcPath, aerr := ensureAudioPath(ctx)
+		if aerr != nil {
+			return nil, aerr
+		}
+		if err := ops.CutMP3(ctx, srcPath, media.Span{Start: rec.StartSeconds, End: rec.EndSeconds}, dest); err != nil {
 			return nil, err
 		}
 		audioPath = dest
@@ -306,13 +335,14 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		ClipText:                rec.ClipText,
 		Reason:                  rec.Reason,
 		Verified:                rec.Verified,
+		ContentHash:             req.ContentHash,
 		Model:                   req.Model,
 		SummarizerModel:         sumModel,
 		CacheHits:               hits,
 	}, nil
 }
 
-func resolveRange(ctx context.Context, req Request, ops MediaOps, words []captions.Word, origDur float64) (Record, error) {
+func resolveRange(ctx context.Context, req Request, ops MediaOps, ensureAudio func(context.Context) (string, error), words []captions.Word, origDur float64) (Record, error) {
 	start := *req.StartSeconds
 	end := *req.EndSeconds
 	if start < 0 || end <= start {
@@ -326,7 +356,7 @@ func resolveRange(ctx context.Context, req Request, ops MediaOps, words []captio
 		end = origDur
 	}
 	req.decision("range", "requested_start", start, "requested_end", end)
-	start, end = snapAndPad(ctx, req, ops, start, end, origDur)
+	start, end = snapAndPad(ctx, req, ops, ensureAudio, start, end, origDur)
 	text := ""
 	if len(words) > 0 {
 		text = digest.KeptText(words, []digest.KeepRange{{Start: start, End: end}})
@@ -337,13 +367,17 @@ func resolveRange(ctx context.Context, req Request, ops MediaOps, words []captio
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: "explicit timestamps", Verified: false}, nil
 }
 
-func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, words []captions.Word, origDur *float64, sumModel string) (Record, error) {
+func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio func(context.Context) (string, error), query string, words []captions.Word, origDur *float64, sumModel string) (Record, error) {
 	if len(words) == 0 {
 		if req.ASR == nil {
 			return Record{}, fmt.Errorf("clip: missing ASR source")
 		}
 		req.decision("words", "words_cache", "miss", "action", "transcribe_verbose")
-		verbose, err := req.ASR.TranscribeVerbose(ctx, req.Path, req.Model, req.Language, req.TranscriptMode)
+		srcPath, err := ensureAudio(ctx)
+		if err != nil {
+			return Record{}, err
+		}
+		verbose, err := req.ASR.TranscribeVerbose(ctx, srcPath, req.Model, req.Language, req.TranscriptMode)
 		if err != nil {
 			return Record{}, err
 		}
@@ -425,7 +459,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 		}
 	}
 
-	start, end := snapAndPad(ctx, req, ops, sents[first].Start, sents[last].End, *origDur)
+	start, end := snapAndPad(ctx, req, ops, ensureAudio, sents[first].Start, sents[last].End, *origDur)
 	text := digest.KeptText(words, []digest.KeepRange{{Start: start, End: end}})
 	reason := strings.TrimSpace(verdict.Reason)
 	if reason == "" {
@@ -435,11 +469,13 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, query string, 
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: reason, Verified: true}, nil
 }
 
-func snapAndPad(ctx context.Context, req Request, ops MediaOps, start, end, duration float64) (float64, float64) {
+func snapAndPad(ctx context.Context, req Request, ops MediaOps, ensureAudio func(context.Context) (string, error), start, end, duration float64) (float64, float64) {
 	beforeStart, beforeEnd := start, end
 	if req.SnapToSilence {
-		silence, err := ops.DetectSilence(ctx, req.Path)
-		if err != nil {
+		srcPath, aerr := ensureAudio(ctx)
+		if aerr != nil {
+			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", aerr.Error())
+		} else if silence, err := ops.DetectSilence(ctx, srcPath); err != nil {
 			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", err.Error())
 		} else {
 			snapped := media.SnapSpan(start, end, silence, duration)

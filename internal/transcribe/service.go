@@ -19,7 +19,6 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
-	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/source"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
 
@@ -30,6 +29,7 @@ type Progress func(done, total float64, message string)
 // Request is the MCP tool input.
 type Request struct {
 	Source         string
+	ContentHash    string
 	Model          string
 	Language       string
 	TranscriptMode string
@@ -60,6 +60,7 @@ type ClipRequest struct {
 // DigestRequest is the MCP tool input for digest.
 type DigestRequest struct {
 	Source          string
+	ContentHash     string
 	Podcast         string
 	Episode         string
 	Model           string
@@ -74,6 +75,7 @@ type Result struct {
 	Text            string  `json:"text"`
 	DurationSeconds float64 `json:"duration_seconds"`
 	Language        string  `json:"language,omitempty"`
+	ContentHash     string  `json:"content_hash,omitempty"`
 	Model           string  `json:"model"`
 	Chunks          int     `json:"chunks,omitempty"`
 	CacheHit        bool    `json:"cache_hit,omitempty"`
@@ -141,6 +143,19 @@ func (f fileWords) Words(ctx context.Context, path, model, language, transcriptM
 
 func (f fileWords) TranscribeVerbose(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
 	return f.svc.verboseForFile(ctx, path, model, language, transcriptMode)
+}
+
+type lazyWordSource struct {
+	svc  *Service
+	prep *preparedSource
+}
+
+func (l lazyWordSource) Words(ctx context.Context, _, model, language, transcriptMode string) ([]captions.Word, error) {
+	path, err := l.prep.EnsureAudio(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return l.svc.wordsForFile(ctx, path, model, language, transcriptMode)
 }
 
 type transcriptCacheAdapter struct {
@@ -303,23 +318,15 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	if model == "" {
 		model = s.cfg.Model
 	}
-	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:        s.cfg.AudioRoot,
-		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
-		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
-	})
+	prep, err := s.prepareSource(ctx, "digest", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("digest", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
-	defer resolved.Cleanup()
+	defer prep.Cleanup()
 
-	contentHash, err := hashFile(resolved.Path)
-	if err != nil {
-		return nil, err
-	}
+	contentHash := prep.contentHash
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
-	s.recordMetadata(ctx, resolved, req.Source, contentHash, 0, req.Podcast, req.Episode)
 
 	wordCache := s.wordCacheFor(contentHash)
 	digestStore := s.digestStoreFor(contentHash)
@@ -327,40 +334,43 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	if s.store != nil {
 		transcriptCache = transcriptCacheAdapter{
 			store:       s.store,
-			source:      req.Source,
+			source:      prep.sourceHint,
 			contentHash: contentHash,
 			model:       model,
 		}
 	}
 
 	out, err := digest.Run(ctx, digest.Request{
-		Path:            resolved.Path,
-		ContentHash:     contentHash,
-		TranscriptKey:   transcriptKey,
-		Model:           model,
-		Language:        req.Language,
-		TranscriptMode:  req.TranscriptMode,
-		SummarizerModel: req.SummarizerModel,
-		Transcripts:     transcriptCache,
-		Words:           wordCache,
-		Digests:         digestStore,
-		Audio:           s.audioStore,
-		ASR:             fileWords{svc: s},
-		Summarizer:      s.summarizer,
-		Media:           s.mediaOps,
-		Progress:        digest.Progress(req.OnProgress),
+		Path:                 prep.ImmediatePath(),
+		KnownDurationSeconds: prep.meta.DurationSeconds,
+		EnsureAudio:          prep.EnsureAudio,
+		ContentHash:          contentHash,
+		TranscriptKey:        transcriptKey,
+		Model:                model,
+		Language:             req.Language,
+		TranscriptMode:       req.TranscriptMode,
+		SummarizerModel:      req.SummarizerModel,
+		Transcripts:          transcriptCache,
+		Words:                wordCache,
+		Digests:              digestStore,
+		Audio:                s.audioStore,
+		ASR:                  fileWords{svc: s},
+		Summarizer:           s.summarizer,
+		Media:                s.mediaOps,
+		Progress:             digest.Progress(req.OnProgress),
 	})
 	if err != nil {
 		s.log.Error("digest", "request_id", requestID, "err", err)
 		return nil, err
 	}
-	if out.OriginalDurationSeconds > 0 {
-		s.recordMetadata(ctx, resolved, req.Source, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
+	if out.OriginalDurationSeconds > 0 && prep.HasResolved() {
+		s.recordMetadata(ctx, prep.resolved, prep.sourceHint, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
 	}
+	sourceKind, host, _ := prep.SourceInfo()
 	s.log.Info("digest done",
 		"request_id", requestID,
-		"source_kind", resolved.SourceKind,
-		"host", resolved.Host,
+		"source_kind", sourceKind,
+		"host", host,
 		"orig_duration_s", out.OriginalDurationSeconds,
 		"abbrev_duration_s", out.AbbreviatedDurationSeconds,
 		"keep_ranges", len(out.KeepRanges),
@@ -379,13 +389,14 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	if model == "" {
 		model = s.cfg.Model
 	}
-	resolved, sourceHint, contentHash, meta, err := s.resolveClipSource(ctx, req, requestID)
+	prep, err := s.prepareSource(ctx, "clip", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
-	defer resolved.Cleanup()
+	defer prep.Cleanup()
 
+	contentHash := prep.contentHash
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 	wordCache := s.wordCacheFor(contentHash)
 	clipStore := s.clipStoreFor(contentHash)
@@ -393,7 +404,7 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	if s.store != nil {
 		transcriptCache = transcriptCacheAdapter{
 			store:       s.store,
-			source:      sourceHint,
+			source:      prep.sourceHint,
 			contentHash: contentHash,
 			model:       model,
 		}
@@ -401,46 +412,49 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 
 	selector, _ := s.summarizer.(clip.Selector)
 	out, err := clip.Run(ctx, clip.Request{
-		Path:            resolved.Path,
-		SourceHint:      sourceHint,
-		PodcastSlug:     meta.PodcastSlug,
-		EpisodeSlug:     meta.EpisodeSlug,
-		PodcastHint:     req.Podcast,
-		EpisodeHint:     req.Episode,
-		ContentHash:     contentHash,
-		TranscriptKey:   transcriptKey,
-		Model:           model,
-		Language:        req.Language,
-		TranscriptMode:  req.TranscriptMode,
-		SummarizerModel: req.SummarizerModel,
-		Query:           req.Query,
-		StartSeconds:    req.StartSeconds,
-		EndSeconds:      req.EndSeconds,
-		MaxDurationS:    req.MaxDurationS,
-		PadBeforeS:      req.PadBeforeS,
-		PadAfterS:       req.PadAfterS,
-		SnapToSilence:   req.SnapToSilence,
-		RequestID:       requestID,
-		Transcripts:     transcriptCache,
-		Words:           wordCache,
-		Clips:           clipStore,
-		Audio:           s.audioStore,
-		ASR:             fileWords{svc: s},
-		Selector:        selector,
-		Media:           s.clipMediaOps,
-		Log:             s.log,
+		Path:                 prep.ImmediatePath(),
+		KnownDurationSeconds: prep.meta.DurationSeconds,
+		EnsureAudio:          prep.EnsureAudio,
+		SourceHint:           prep.sourceHint,
+		PodcastSlug:          prep.meta.PodcastSlug,
+		EpisodeSlug:          prep.meta.EpisodeSlug,
+		PodcastHint:          req.Podcast,
+		EpisodeHint:          req.Episode,
+		ContentHash:          contentHash,
+		TranscriptKey:        transcriptKey,
+		Model:                model,
+		Language:             req.Language,
+		TranscriptMode:       req.TranscriptMode,
+		SummarizerModel:      req.SummarizerModel,
+		Query:                req.Query,
+		StartSeconds:         req.StartSeconds,
+		EndSeconds:           req.EndSeconds,
+		MaxDurationS:         req.MaxDurationS,
+		PadBeforeS:           req.PadBeforeS,
+		PadAfterS:            req.PadAfterS,
+		SnapToSilence:        req.SnapToSilence,
+		RequestID:            requestID,
+		Transcripts:          transcriptCache,
+		Words:                wordCache,
+		Clips:                clipStore,
+		Audio:                s.audioStore,
+		ASR:                  fileWords{svc: s},
+		Selector:             selector,
+		Media:                s.clipMediaOps,
+		Log:                  s.log,
 	})
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "err", err)
 		return nil, err
 	}
-	if out.OriginalDurationSeconds > 0 && meta.DurationSeconds == 0 {
-		s.recordMetadata(ctx, resolved, sourceHint, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
+	if out.OriginalDurationSeconds > 0 && prep.meta.DurationSeconds == 0 && prep.HasResolved() {
+		s.recordMetadata(ctx, prep.resolved, prep.sourceHint, contentHash, out.OriginalDurationSeconds, req.Podcast, req.Episode)
 	}
+	sourceKind, host, _ := prep.SourceInfo()
 	s.log.Info("clip done",
 		"request_id", requestID,
-		"source_kind", resolved.SourceKind,
-		"host", resolved.Host,
+		"source_kind", sourceKind,
+		"host", host,
 		"start_seconds", out.StartSeconds,
 		"end_seconds", out.EndSeconds,
 		"duration_s", out.DurationSeconds,
@@ -465,37 +479,31 @@ func (s *Service) Lookup(ctx context.Context, q MetadataQuery) (*LookupResult, e
 	return &LookupResult{Count: len(matches), Matches: matches}, nil
 }
 
-// Captions returns SRT and VTT for one source, reusing cached word timestamps.
+// Captions returns SRT and VTT for one source or cached content_hash, reusing cached word timestamps.
 func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportResult, error) {
+	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
 	model := req.Model
 	if model == "" {
 		model = s.cfg.Model
 	}
-	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:        s.cfg.AudioRoot,
-		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
-		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
-	})
+	prep, err := s.prepareSource(ctx, "captions", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		return nil, err
 	}
-	defer resolved.Cleanup()
+	defer prep.Cleanup()
 
-	contentHash, err := hashFile(resolved.Path)
-	if err != nil {
-		return nil, err
-	}
-	s.recordMetadata(ctx, resolved, req.Source, contentHash, 0, req.Podcast, req.Episode)
+	contentHash := prep.contentHash
 	key := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 
 	return captions.Export(ctx, captions.ExportRequest{
-		Path:           resolved.Path,
+		Path:           prep.ImmediatePath(),
+		ContentHash:    contentHash,
 		Key:            key,
 		Model:          model,
 		Language:       req.Language,
 		TranscriptMode: req.TranscriptMode,
 		Cache:          s.wordCacheFor(contentHash),
-		From:           fileWords{svc: s},
+		From:           lazyWordSource{svc: s, prep: prep},
 	})
 }
 
@@ -518,22 +526,15 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 
 	dlStart := time.Now()
-	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:        s.cfg.AudioRoot,
-		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
-		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
-	})
+	prep, err := s.prepareSource(ctx, "transcribe", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("transcribe", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
-	defer resolved.Cleanup()
+	defer prep.Cleanup()
 	downloadMS := time.Since(dlStart).Milliseconds()
 
-	contentHash, err := hashFile(resolved.Path)
-	if err != nil {
-		s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_hash", "err", err)
-	}
+	contentHash := prep.contentHash
 	cacheKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 
 	if s.store != nil && contentHash != "" {
@@ -545,6 +546,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 				Text:            ent.Text,
 				DurationSeconds: ent.DurationSeconds,
 				Language:        ent.Language,
+				ContentHash:     contentHash,
 				Model:           ent.Model,
 				Chunks:          ent.Chunks,
 				CacheHit:        true,
@@ -552,13 +554,16 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			if res.Model == "" {
 				res.Model = model
 			}
-			s.recordMetadata(ctx, resolved, req.Source, contentHash, res.DurationSeconds, req.Podcast, req.Episode)
+			if prep.HasResolved() {
+				s.recordMetadata(ctx, prep.resolved, prep.sourceHint, contentHash, res.DurationSeconds, req.Podcast, req.Episode)
+			}
+			sourceKind, host, byteCount := prep.SourceInfo()
 			s.log.Info("transcribe done",
 				"request_id", requestID,
 				"stage", "cache",
-				"source_kind", resolved.SourceKind,
-				"host", resolved.Host,
-				"bytes", resolved.Bytes,
+				"source_kind", sourceKind,
+				"host", host,
+				"bytes", byteCount,
 				"audio_duration_s", res.DurationSeconds,
 				"download_ms", downloadMS,
 				"probe_ms", int64(0),
@@ -573,15 +578,22 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
+	audioPath, err := prep.EnsureAudio(ctx)
+	if err != nil {
+		s.log.Error("transcribe", "request_id", requestID, "stage", "retrieve", "err", err)
+		return nil, err
+	}
+	_, _, byteCount := prep.SourceInfo()
+
 	probeStart := time.Now()
-	probe, err := media.ProbeFile(ctx, resolved.Path)
+	probe, err := media.ProbeFile(ctx, audioPath)
 	probeMS := time.Since(probeStart).Milliseconds()
 	if err != nil {
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
-		probe = &media.Probe{SizeBytes: resolved.Bytes}
+		probe = &media.Probe{SizeBytes: byteCount}
 	}
 
-	files := []string{resolved.Path}
+	files := []string{audioPath}
 	if media.NeedsSplit(probe, s.cfg.MaxDurationS, s.cfg.MaxFileSizeMB) {
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "split",
 			"audio_duration_s", probe.DurationS, "bytes", probe.SizeBytes)
@@ -591,7 +603,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			return nil, fmt.Errorf("split: %w", err)
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		parts, err := media.SplitSilence(ctx, resolved.Path, dir, s.cfg.MaxDurationS)
+		parts, err := media.SplitSilence(ctx, audioPath, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			s.log.Error("transcribe", "request_id", requestID, "stage", "split", "err", err)
 			return nil, err
@@ -626,6 +638,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		Text:            text,
 		DurationSeconds: totalDur,
 		Language:        lang,
+		ContentHash:     contentHash,
 		Model:           model,
 		Chunks:          len(files),
 	}
@@ -633,7 +646,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	if s.store != nil && contentHash != "" && text != "" {
 		if perr := s.store.Put(ctx, Entry{
 			Key:             cacheKey,
-			Source:          req.Source,
+			Source:          prep.sourceHint,
 			ContentHash:     contentHash,
 			Text:            text,
 			DurationSeconds: totalDur,
@@ -644,16 +657,17 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_put", "err", perr)
 		}
 	}
-	if contentHash != "" {
-		s.recordMetadata(ctx, resolved, req.Source, contentHash, totalDur, req.Podcast, req.Episode)
+	if contentHash != "" && prep.HasResolved() {
+		s.recordMetadata(ctx, prep.resolved, prep.sourceHint, contentHash, totalDur, req.Podcast, req.Episode)
 	}
 
+	sourceKind, host, byteCount := prep.SourceInfo()
 	s.log.Info("transcribe done",
 		"request_id", requestID,
 		"stage", "done",
-		"source_kind", resolved.SourceKind,
-		"host", resolved.Host,
-		"bytes", resolved.Bytes,
+		"source_kind", sourceKind,
+		"host", host,
+		"bytes", byteCount,
 		"audio_duration_s", res.DurationSeconds,
 		"download_ms", downloadMS,
 		"probe_ms", probeMS,

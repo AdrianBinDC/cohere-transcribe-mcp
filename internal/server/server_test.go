@@ -642,3 +642,46 @@ func TestMCPOriginProtection(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPToolSourceContentHashValidation(t *testing.T) {
+	s := New(testServerConfig(t), slog.Default())
+	cases := []struct {
+		name   string
+		tool   string
+		args   map[string]any
+		substr string
+	}{
+		{name: "transcribe both", tool: "transcribe", args: map[string]any{"source": "a.mp3", "content_hash": "abc"}, substr: "either source or content_hash"},
+		{name: "transcribe neither", tool: "transcribe", args: map[string]any{}, substr: "provide source or content_hash"},
+		{name: "captions both", tool: "captions", args: map[string]any{"source": "a.mp3", "content_hash": "abc"}, substr: "either source or content_hash"},
+		{name: "captions neither", tool: "captions", args: map[string]any{}, substr: "provide source or content_hash"},
+		{name: "digest both", tool: "digest", args: map[string]any{"source": "a.mp3", "content_hash": "abc"}, substr: "either source or content_hash"},
+		{name: "digest neither", tool: "digest", args: map[string]any{}, substr: "provide source or content_hash"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := mcpRPC(t, 1, "tools/call", mcpMetaParams(map[string]any{
+				"name":      tc.tool,
+				"arguments": tc.args,
+			}))
+			rr := postMCP(t, s.Handler(), rpc, "tools/call", tc.tool)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			var resp struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("json: %v body=%s", err, rr.Body.String())
+			}
+			if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, tc.substr) {
+				t.Fatalf("unexpected tool result: %+v", resp.Result)
+			}
+		})
+	}
+}

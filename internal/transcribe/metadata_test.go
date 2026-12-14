@@ -16,6 +16,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/source"
 )
@@ -23,6 +24,7 @@ import (
 type memMetaStore struct {
 	transcripts map[string]Entry
 	words       map[string][]captions.Word
+	digests     map[string]digest.Record
 	clips       map[string]clip.Record
 	meta        map[string]AudioMetadata
 }
@@ -31,6 +33,7 @@ func newMemMetaStore() *memMetaStore {
 	return &memMetaStore{
 		transcripts: map[string]Entry{},
 		words:       map[string][]captions.Word{},
+		digests:     map[string]digest.Record{},
 		clips:       map[string]clip.Record{},
 		meta:        map[string]AudioMetadata{},
 	}
@@ -53,6 +56,16 @@ func (m *memMetaStore) GetWords(_ context.Context, key string) ([]captions.Word,
 
 func (m *memMetaStore) PutWords(_ context.Context, key string, words []captions.Word) error {
 	m.words[key] = words
+	return nil
+}
+
+func (m *memMetaStore) GetDigest(_ context.Context, key string) (digest.Record, bool, error) {
+	r, ok := m.digests[key]
+	return r, ok, nil
+}
+
+func (m *memMetaStore) PutDigest(_ context.Context, key string, rec digest.Record) error {
+	m.digests[key] = rec
 	return nil
 }
 
@@ -135,9 +148,11 @@ func TestClipByContentHashReRetrievesURLAndDetectsDAI(t *testing.T) {
 	var body atomic.Value
 	body.Store([]byte("episode-42-original-audio-bytes"))
 	var status atomic.Int32
+	var audioHits atomic.Int32
 	status.Store(http.StatusOK)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		audioHits.Add(1)
 		code := int(status.Load())
 		if code != http.StatusOK {
 			w.WriteHeader(code)
@@ -184,7 +199,7 @@ func TestClipByContentHashReRetrievesURLAndDetectsDAI(t *testing.T) {
 	}
 	hash := found.Matches[0].ContentHash
 
-	// Re-retrieve via content_hash when URL serves identical bytes: succeeds cleanly.
+	// Re-retrieve via content_hash for an uncached range when URL serves identical bytes: succeeds cleanly.
 	start2, end2 := 10.0, 15.0
 	second, err := svc.Clip(ctx, ClipRequest{
 		ContentHash:   hash,
@@ -198,14 +213,36 @@ func TestClipByContentHashReRetrievesURLAndDetectsDAI(t *testing.T) {
 	if !strings.Contains(second.AudioPath, filepath.Join("example-podcast", "episode-42")) {
 		t.Fatalf("second path=%q", second.AudioPath)
 	}
+	if second.ContentHash != hash {
+		t.Fatalf("second content_hash=%q want %q", second.ContentHash, hash)
+	}
 
-	// DAI change: URL returns different bytes -> must fail with ErrContentChanged, not cut.
+	// Warm hit on the exact same range [10.0, 15.0]: zero HTTP requests.
+	hitsBeforeWarm := audioHits.Load()
+	warm, err := svc.Clip(ctx, ClipRequest{
+		ContentHash:   hash,
+		StartSeconds:  &start2,
+		EndSeconds:    &end2,
+		SnapToSilence: false,
+	})
+	if err != nil {
+		t.Fatalf("warm clip: %v", err)
+	}
+	if !warm.CacheHits.Clip || !warm.CacheHits.Audio {
+		t.Fatalf("expected warm clip+audio cache hit, got %+v", warm.CacheHits)
+	}
+	if audioHits.Load() != hitsBeforeWarm {
+		t.Fatalf("expected 0 HTTP requests on warm clip hit, got %d", audioHits.Load()-hitsBeforeWarm)
+	}
+
+	// DAI change on uncached range [20.0, 25.0]: URL returns different bytes -> must fail with ErrContentChanged, not cut.
+	start3, end3 := 20.0, 25.0
 	cutsBefore := clipMedia.cutCalls
 	body.Store([]byte("episode-42-with-different-dynamic-ad-inserted"))
 	_, err = svc.Clip(ctx, ClipRequest{
 		ContentHash:   hash,
-		StartSeconds:  &start2,
-		EndSeconds:    &end2,
+		StartSeconds:  &start3,
+		EndSeconds:    &end3,
 		SnapToSilence: false,
 	})
 	if !errors.Is(err, ErrContentChanged) {
@@ -215,12 +252,12 @@ func TestClipByContentHashReRetrievesURLAndDetectsDAI(t *testing.T) {
 		t.Fatalf("expected no cut on hash mismatch, cutCalls=%d", clipMedia.cutCalls)
 	}
 
-	// Dead URL -> must fail with source.ErrSourceUnavailable.
+	// Dead URL on uncached range -> must fail with source.ErrSourceUnavailable.
 	status.Store(http.StatusGone)
 	_, err = svc.Clip(ctx, ClipRequest{
 		ContentHash:   hash,
-		StartSeconds:  &start2,
-		EndSeconds:    &end2,
+		StartSeconds:  &start3,
+		EndSeconds:    &end3,
 		SnapToSilence: false,
 	})
 	if !errors.Is(err, source.ErrSourceUnavailable) || !strings.Contains(err.Error(), "status=410") {
@@ -266,14 +303,15 @@ func TestClipByContentHashReportsMissingLocalFile(t *testing.T) {
 	}
 	hash := found.Matches[0].ContentHash
 
-	// Delete the local file; re-clipping by content_hash must report ErrSourceNotFound naming the path.
+	// Delete the local file; re-clipping an uncached range by content_hash must report ErrSourceNotFound naming the path.
 	if err := os.Remove(localFile); err != nil {
 		t.Fatal(err)
 	}
+	start2, end2 := 5.0, 8.0
 	_, err = svc.Clip(ctx, ClipRequest{
 		ContentHash:   hash,
-		StartSeconds:  &start,
-		EndSeconds:    &end,
+		StartSeconds:  &start2,
+		EndSeconds:    &end2,
 		SnapToSilence: false,
 	})
 	if !errors.Is(err, source.ErrSourceNotFound) || !strings.Contains(err.Error(), localFile) {

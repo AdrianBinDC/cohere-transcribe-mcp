@@ -52,31 +52,33 @@ The default setup binds MCP to **localhost only**: the Go binary listens on `127
 | 🎧 `clip` | One quote, topic, or timestamp range | Reuses word timestamps; fetches them on a query miss | Only for `query` clips, to choose and then verify | Clip text, times, and a 30m MP3 path |
 | 🔎 `lookup` | Find previously processed episodes | Never | Never | Stored metadata, source refs, and cache status |
 
-### 1. 📝 `transcribe(source, model?, language?, transcript_mode?)`
+### 1. 📝 `transcribe(source?, content_hash?, model?, language?, transcript_mode?)`
 
-Fast speech-to-text from a local file (optional `MCP_AUDIO_ROOT` jail) or URL (follows redirects).
+Fast speech-to-text from a local file (optional `MCP_AUDIO_ROOT` jail), URL (follows redirects), or cached `content_hash` (mutually exclusive with `source`).
 
-- **Returns:** `text`, `duration_seconds`, `model`, plus optional `language`, `chunks`, and `cache_hit`.
+- **Returns:** `text`, `duration_seconds`, `content_hash`, `model`, plus optional `language`, `chunks`, and `cache_hit`.
 - **Lean by contract:** never requests word timestamps, never generates captions, and never calls the summarizer.
-- **Cached 30 days:** repeating `transcribe` on identical audio bytes skips the GPU completely.
+- **Cached 30 days:** repeating `transcribe` on identical audio bytes — or passing `content_hash` — skips the GPU and re-download completely.
 
-### 2. 💬 `captions(source, model?, language?, transcript_mode?)`
+### 2. 💬 `captions(source?, content_hash?, model?, language?, transcript_mode?)`
 
-Generates ready-to-use **SRT** (`HH:MM:SS,mmm`) and **WebVTT** (`WEBVTT`, `HH:MM:SS.mmm`) captions from word-level timestamps.
+Generates ready-to-use **SRT** (`HH:MM:SS,mmm`) and **WebVTT** (`WEBVTT`, `HH:MM:SS.mmm`) captions from word-level timestamps by `source` or cached `content_hash`.
 
-- **Returns:** `srt`, `vtt`, `cue_count`, and optional `cache_hit`.
+- **Returns:** `srt`, `vtt`, `cue_count`, `content_hash`, and optional `cache_hit`.
 - **Smart grouping & offsets:** breaks cues cleanly at sentence boundaries, duration, or line length, and keeps split long-audio chunks aligned to the original timeline.
-- **Cached 30 days:** word timestamps are shared with `digest`; repeat calls rebuild captions locally with zero GPU work.
+- **Cached 30 days:** word timestamps are shared with `digest`; repeat calls (or calls by `content_hash`) rebuild captions locally with zero GPU work and zero HTTP downloads.
 
-### 3. ✂️ `digest(source, model?, language?, transcript_mode?, summarizer_model?)`
+### 3. ✂️ `digest(source?, content_hash?, model?, language?, transcript_mode?, summarizer_model?)`
 
-Turns a long recording (for example, *Example Podcast — Episode 42*) into a full summary, a tight ad-free listening cut, and an abbreviated summary of the kept material.
+Turns a long recording (for example, *Example Podcast — Episode 42*) from `source` or cached `content_hash` into a full summary, a tight ad-free listening cut, and an abbreviated summary of the kept material.
 
 1. Reuses cached transcript and word timestamps when present (or fetches them in one `verbose_json` pass).
 2. Asks your local OpenAI-compatible chat-completions server (`MCP_SUMMARIZER_BASE_URL`, thinking disabled) for a **full summary** of the original transcript.
 3. Selects high-signal timed keep ranges — keeping main claims and key details while dropping ads, sponsor reads, previews, and filler.
 4. Snaps cut boundaries to nearby silence with `ffmpeg` (falling back gracefully to word edges if no silence is nearby) and joins the kept segments into a single speech MP3.
 5. Writes an **abbreviated summary** covering only the kept material.
+
+When called with `content_hash`, warm JSON + fresh MP3 cache hits return immediately with zero HTTP downloads; if the MP3 expired, `digest` re-retrieves the stored source (verifying SHA-256 to guard against dynamic ad insertion) and rebuilds only the MP3.
 
 Example response:
 
@@ -92,6 +94,7 @@ Example response:
   "keep_ranges": [
     { "start": 12.4, "end": 184.2, "reason": "Main claim and supporting data." }
   ],
+  "content_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "model": "cohere-nano",
   "summarizer_model": "local-model",
   "cache_hits": {
@@ -136,7 +139,7 @@ For a query, `clip` reuses cached word timestamps, or fetches them once if they 
 }
 ```
 
-**Re-retrieving by `content_hash`.** Pass `content_hash` from `lookup` to cut another clip from a previously processed episode. If the stored source is a URL, re-downloading it is normal work and not an error. If the re-downloaded bytes no longer match `content_hash` (for example, dynamic ad insertion), `clip` fails explicitly instead of cutting shifted timestamps. If the stored source is a local file that no longer exists, `clip` returns a missing-file error naming that path.
+**Re-retrieving by `content_hash`.** Pass `content_hash` from `lookup` or any prior tool result (`transcribe`, `captions`, `digest`, `clip`) to cut another clip from a previously processed episode. On warm clip + fresh MP3 cache hits, no download occurs. On a cache miss or expired MP3, if the stored source is a URL, re-downloading it is normal work and not an error. If the re-downloaded bytes no longer match `content_hash` (for example, dynamic ad insertion), `clip` fails explicitly instead of cutting shifted timestamps. If the stored source is a local file that no longer exists, `clip` returns a missing-file error naming that path.
 
 Optional controls:
 
@@ -159,6 +162,7 @@ Example response:
   "clip_text": "There are two kinds of tools that stay useful for a long time.",
   "reason": "This sentence states the requested point.",
   "verified": true,
+  "content_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "model": "cohere-nano",
   "summarizer_model": "local-model",
   "cache_hits": {
