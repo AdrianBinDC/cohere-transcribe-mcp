@@ -24,6 +24,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "")
 	t.Setenv("MCP_ALLOWED_ORIGINS", "")
 	t.Setenv("MCP_JSON_RESPONSE", "")
+	t.Setenv("MCP_ALLOW_PRIVATE_URLS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -31,6 +32,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.JSONResponse {
 		t.Fatal("JSONResponse should default false (SSE enabled)")
+	}
+	if cfg.AllowPrivateURLs {
+		t.Fatal("AllowPrivateURLs should default false")
 	}
 	if len(cfg.AllowedOrigins) != 0 {
 		t.Fatalf("AllowedOrigins=%v", cfg.AllowedOrigins)
@@ -138,5 +142,16 @@ func TestLoadRejectsBadAllowedOrigins(t *testing.T) {
 	t.Setenv("MCP_ALLOWED_ORIGINS", "https://app.example.com/path")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error for origin with path")
+	}
+}
+
+func TestLoadAllowPrivateURLs(t *testing.T) {
+	t.Setenv("MCP_ALLOW_PRIVATE_URLS", "1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AllowPrivateURLs {
+		t.Fatal("expected AllowPrivateURLs=true when MCP_ALLOW_PRIVATE_URLS=1")
 	}
 }

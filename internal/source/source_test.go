@@ -3,8 +3,11 @@ package source
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +47,7 @@ func TestDownloadUnavailableURLReturnsTypedError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := Resolve(context.Background(), srv.URL+"/gone.mp3", Options{MaxFileSizeMB: 1})
+	_, err := Resolve(context.Background(), srv.URL+"/gone.mp3", Options{MaxFileSizeMB: 1, AllowPrivateURLs: true})
 	if !errors.Is(err, ErrSourceUnavailable) || !strings.Contains(err.Error(), "status=404") {
 		t.Fatalf("expected ErrSourceUnavailable with status=404, got %v", err)
 	}
@@ -63,7 +66,7 @@ func TestDownloadFollowsRedirects(t *testing.T) {
 	}))
 	defer redir.Close()
 
-	got, err := Resolve(context.Background(), redir.URL+"/start", Options{MaxFileSizeMB: 1})
+	got, err := Resolve(context.Background(), redir.URL+"/start", Options{MaxFileSizeMB: 1, AllowPrivateURLs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +93,7 @@ func TestDownloadRedirectLimit(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := Resolve(context.Background(), srv.URL+"/start", Options{MaxFileSizeMB: 1})
+	_, err := Resolve(context.Background(), srv.URL+"/start", Options{MaxFileSizeMB: 1, AllowPrivateURLs: true})
 	if err == nil {
 		t.Fatal("expected redirect limit error")
 	}
@@ -226,5 +229,149 @@ func TestResolvePathJailSymlinksAndPrefix(t *testing.T) {
 	got.Cleanup()
 	if _, err := Resolve(context.Background(), filepath.Join(rootSymlink, "escape.mp3"), Options{AudioRoot: rootSymlink, MaxFileSizeMB: 1}); !errors.Is(err, ErrPathDenied) {
 		t.Fatalf("symlinked AudioRoot escape: expected ErrPathDenied, got %v", err)
+	}
+}
+
+func TestIsBlockedAddr(t *testing.T) {
+	tests := []struct {
+		ip      string
+		blocked bool
+	}{
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"192.168.1.1", true},
+		{"fc00::1", true},
+		{"169.254.169.254", true},
+		{"fe80::1", true},
+		{"0.0.0.0", true},
+		{"::", true},
+		{"224.0.0.1", true},
+		{"ff02::1", true},
+		{"100.64.0.1", true},
+		{"::ffff:127.0.0.1", true},
+		{"::ffff:169.254.169.254", true},
+		{"93.184.216.34", false},
+		{"1.1.1.1", false},
+		{"2606:2800:220:1:248:1893:25c8:1946", false},
+	}
+	for _, tc := range tests {
+		addr, err := netip.ParseAddr(tc.ip)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", tc.ip, err)
+		}
+		if got := isBlockedAddr(addr); got != tc.blocked {
+			t.Errorf("isBlockedAddr(%q) = %v, want %v", tc.ip, got, tc.blocked)
+		}
+	}
+	if !isBlockedAddr(netip.Addr{}) {
+		t.Error("expected invalid zero netip.Addr to be blocked")
+	}
+}
+
+func TestDownloadBlocksSSRFTargets(t *testing.T) {
+	targets := []string{
+		"http://127.0.0.1:8080/audio.mp3",
+		"http://[::1]:8080/audio.mp3",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal.mp3",
+	}
+	for _, target := range targets {
+		_, err := Resolve(context.Background(), target, Options{MaxFileSizeMB: 1})
+		if !errors.Is(err, ErrURLBlocked) {
+			t.Errorf("Resolve(%q) = %v, want ErrURLBlocked", target, err)
+		}
+	}
+}
+
+func TestDownloadBlocksRedirectToPrivateIP(t *testing.T) {
+	origLookup := lookupIPAddr
+	origDial := dialContext
+	t.Cleanup(func() {
+		lookupIPAddr = origLookup
+		dialContext = origDial
+	})
+
+	var targetRedirect string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetRedirect, http.StatusFound)
+	}))
+	defer srv.Close()
+
+	lookupIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host == "public.example.test" {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	dialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == "93.184.216.34:80" {
+			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+
+	redirects := []string{
+		srv.URL + "/secret.mp3",
+		"http://169.254.169.254/latest/meta-data/",
+		"file:///etc/passwd",
+	}
+	for _, redir := range redirects {
+		targetRedirect = redir
+		_, err := Resolve(context.Background(), "http://public.example.test/start.mp3", Options{MaxFileSizeMB: 1})
+		if !errors.Is(err, ErrURLBlocked) {
+			t.Errorf("redirect to %q: got %v, want ErrURLBlocked", redir, err)
+		}
+	}
+
+	// DNS resolution returning a blocked IP alongside a public IP must also be rejected.
+	lookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("93.184.216.34")},
+			{IP: net.ParseIP("10.0.0.1")},
+		}, nil
+	}
+	_, err := Resolve(context.Background(), "http://mixed.example.test/audio.mp3", Options{MaxFileSizeMB: 1})
+	if !errors.Is(err, ErrURLBlocked) {
+		t.Errorf("mixed DNS resolution: got %v, want ErrURLBlocked", err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDownloadPreservesInjectedTransport(t *testing.T) {
+	called := false
+	client := &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			called = true
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("custom-transport-audio")),
+				Request:    r,
+			}, nil
+		}),
+	}
+	got, err := Resolve(context.Background(), "http://127.0.0.1:9999/audio.mp3", Options{
+		MaxFileSizeMB: 1,
+		HTTPClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("Resolve with custom transport: %v", err)
+	}
+	defer got.Cleanup()
+	if !called {
+		t.Fatal("expected injected HTTPClient.Transport to be called")
+	}
+	b, err := os.ReadFile(got.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "custom-transport-audio" {
+		t.Fatalf("body=%q", b)
 	}
 }

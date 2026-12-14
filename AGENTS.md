@@ -107,6 +107,7 @@ flowchart LR
 | `COHERE_BASE_URL` | `http://127.0.0.1:8011` | Upstream vLLM (Compose: `http://asr:8000`) |
 | `COHERE_MODEL` | `cohere-nano` | Default ASR model id |
 | `MCP_AUDIO_ROOT` | empty | Optional path jail for local files |
+| `MCP_ALLOW_PRIVATE_URLS` | `0` (off) | Allow downloading URLs that resolve to loopback, private, link-local, or CGNAT IPs (blocked by default for SSRF protection) |
 | `MCP_ALLOWED_ORIGINS` | empty | Extra Origins allowed on `/mcp` (comma-separated absolute `http(s)` origins). Same-origin and requests with no `Origin` are always allowed; anything else gets HTTP 403. |
 | `MCP_MAX_IN_FLIGHT` | `8` | Client-side concurrency semaphore |
 | `MCP_MAX_DURATION_S` | `3900` | Split threshold (keep under vLLM decode cap) |
