@@ -132,6 +132,7 @@ flowchart LR
 | `MCP_SUMMARIZER_API_KEY` | empty | Optional Bearer token for the summarizer endpoint |
 | `MCP_DIGEST_AUDIO_DIR` | `/tmp/cohere-transcribe-mcp-digest` | Shared directory for short-lived digest MP3s |
 | `MCP_DIGEST_AUDIO_TTL_MINUTES` | `30` | Lifetime of abbreviated MP3 files before deletion |
+| `MCP_AUDIO_BITRATE` | `48k` | Speech MP3 bitrate for `digest` and `clip` (`16k`–`320k`; `<=64k` uses 24 kHz mono) |
 
 ---
 

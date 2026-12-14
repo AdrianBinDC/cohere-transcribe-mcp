@@ -59,7 +59,9 @@ type MediaOps interface {
 	ReadTags(ctx context.Context, path string) (media.Tags, error)
 }
 
-type defaultMediaOps struct{}
+type defaultMediaOps struct {
+	bitrateKbps int
+}
 
 func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
 	return media.ProbeFile(ctx, path)
@@ -69,8 +71,8 @@ func (defaultMediaOps) DetectSilenceRange(ctx context.Context, path string, star
 	return media.DetectSilenceRange(ctx, path, start, end)
 }
 
-func (defaultMediaOps) CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error {
-	return media.CutMP3(ctx, srcPath, span, destPath)
+func (o defaultMediaOps) CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error {
+	return media.CutMP3WithBitrate(ctx, srcPath, span, destPath, o.bitrateKbps)
 }
 
 func (defaultMediaOps) ReadTags(ctx context.Context, path string) (media.Tags, error) {
@@ -117,6 +119,7 @@ type Request struct {
 	Language             string
 	TranscriptMode       string
 	SummarizerModel      string
+	AudioBitrateKbps     int
 	Query                string
 	StartSeconds         *float64
 	EndSeconds           *float64
@@ -196,7 +199,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 	ops := req.Media
 	if ops == nil {
-		ops = defaultMediaOps{}
+		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps}
 	}
 	_, _ = req.Audio.CleanupExpired()
 

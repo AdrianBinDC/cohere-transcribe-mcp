@@ -22,6 +22,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MCP_SUMMARIZER_API_KEY", "")
 	t.Setenv("MCP_DIGEST_AUDIO_DIR", "")
 	t.Setenv("MCP_DIGEST_AUDIO_TTL_MINUTES", "")
+	t.Setenv("MCP_AUDIO_BITRATE", "")
 	t.Setenv("MCP_ALLOWED_ORIGINS", "")
 	t.Setenv("MCP_JSON_RESPONSE", "")
 	t.Setenv("MCP_ALLOW_PRIVATE_URLS", "")
@@ -74,6 +75,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.DigestAudioTTL() != 30*time.Minute {
 		t.Fatalf("DigestAudioTTL=%v", cfg.DigestAudioTTL())
+	}
+	if cfg.DigestAudioBitrateKbps != 48 {
+		t.Fatalf("DigestAudioBitrateKbps=%d want 48", cfg.DigestAudioBitrateKbps)
 	}
 }
 
@@ -153,5 +157,33 @@ func TestLoadAllowPrivateURLs(t *testing.T) {
 	}
 	if !cfg.AllowPrivateURLs {
 		t.Fatal("expected AllowPrivateURLs=true when MCP_ALLOW_PRIVATE_URLS=1")
+	}
+}
+
+func TestLoadAudioBitrate(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"48k", 48},
+		{"64", 64},
+		{"96kbps", 96},
+	}
+	for _, tc := range cases {
+		t.Setenv("MCP_AUDIO_BITRATE", tc.raw)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(%q): %v", tc.raw, err)
+		}
+		if cfg.DigestAudioBitrateKbps != tc.want {
+			t.Fatalf("Load(%q)=%d want %d", tc.raw, cfg.DigestAudioBitrateKbps, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"8k", "512k", "bad"} {
+		t.Setenv("MCP_AUDIO_BITRATE", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected error for MCP_AUDIO_BITRATE=%q", bad)
+		}
 	}
 }

@@ -82,7 +82,9 @@ type MediaOps interface {
 	CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error
 }
 
-type defaultMediaOps struct{}
+type defaultMediaOps struct {
+	bitrateKbps int
+}
 
 func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
 	return media.ProbeFile(ctx, path)
@@ -92,8 +94,8 @@ func (defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.
 	return media.DetectSilence(ctx, path)
 }
 
-func (defaultMediaOps) CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error {
-	return media.CutAndJoinMP3(ctx, srcPath, keeps, destPath)
+func (o defaultMediaOps) CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error {
+	return media.CutAndJoinMP3WithBitrate(ctx, srcPath, keeps, destPath, o.bitrateKbps)
 }
 
 // CacheHits reports which cached artifacts were reused on this request.
@@ -147,6 +149,7 @@ type Request struct {
 	Language             string
 	TranscriptMode       string
 	SummarizerModel      string
+	AudioBitrateKbps     int
 
 	Transcripts TranscriptCache
 	Words       captions.WordCache
@@ -184,7 +187,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 	ops := req.Media
 	if ops == nil {
-		ops = defaultMediaOps{}
+		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps}
 	}
 
 	const digestStages = 5.0

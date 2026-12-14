@@ -13,23 +13,24 @@ import (
 
 // Config holds runtime settings for the MCP HTTP server and Cohere upstream.
 type Config struct {
-	Listen                string
-	BaseURL               string
-	Model                 string
-	AudioRoot             string
-	MaxInFlight           int
-	HTTPTimeout           time.Duration
-	MaxDurationS          float64
-	MaxFileSizeMB         int64
-	AllowedOrigins        []string // extra Origins allowed on /mcp (same-origin always ok)
-	CacheEnabled          bool
-	CacheDB               string
-	CacheTTLDays          int
-	SummarizerBaseURL     string
-	SummarizerModel       string
-	SummarizerAPIKey      string
-	DigestAudioDir        string
-	DigestAudioTTLMinutes int
+	Listen                 string
+	BaseURL                string
+	Model                  string
+	AudioRoot              string
+	MaxInFlight            int
+	HTTPTimeout            time.Duration
+	MaxDurationS           float64
+	MaxFileSizeMB          int64
+	AllowedOrigins         []string // extra Origins allowed on /mcp (same-origin always ok)
+	CacheEnabled           bool
+	CacheDB                string
+	CacheTTLDays           int
+	SummarizerBaseURL      string
+	SummarizerModel        string
+	SummarizerAPIKey       string
+	DigestAudioDir         string
+	DigestAudioTTLMinutes  int
+	DigestAudioBitrateKbps int
 	// JSONResponse forces application/json tool responses instead of SSE.
 	// Default false so long tools can emit progress and cancel on disconnect.
 	JSONResponse     bool
@@ -64,6 +65,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.AllowedOrigins = origins
+	bitrateKbps, err := parseAudioBitrateKbps(os.Getenv("MCP_AUDIO_BITRATE"), 48)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.DigestAudioBitrateKbps = bitrateKbps
 	if cfg.CacheDB == "" {
 		cfg.CacheDB = defaultCacheDB()
 	}
@@ -86,6 +92,24 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COHERE_BASE_URL must not be empty")
 	}
 	return cfg, nil
+}
+
+func parseAudioBitrateKbps(raw string, def int) (int, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return def, nil
+	}
+	s = strings.TrimSuffix(s, "kbps")
+	s = strings.TrimSuffix(s, "k")
+	s = strings.TrimSpace(s)
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("MCP_AUDIO_BITRATE: invalid value %q", raw)
+	}
+	if v < 16 || v > 320 {
+		return 0, fmt.Errorf("MCP_AUDIO_BITRATE: %dk out of range (want 16..320)", v)
+	}
+	return v, nil
 }
 
 // parseAllowedOrigins splits a comma-separated Origin allowlist.

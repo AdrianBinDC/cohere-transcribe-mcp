@@ -175,8 +175,36 @@ func MergeSpans(spans []Span, gapS float64) []Span {
 	return merged
 }
 
+// Speech MP3 encoding defaults and bounds.
+const (
+	DefaultAudioBitrateKbps = 48
+	MinAudioBitrateKbps     = 16
+	MaxAudioBitrateKbps     = 320
+)
+
+func normalizeBitrateKbps(kbps int) int {
+	if kbps <= 0 {
+		return DefaultAudioBitrateKbps
+	}
+	return kbps
+}
+
+func sampleRateForBitrate(kbps int) string {
+	if normalizeBitrateKbps(kbps) <= 64 {
+		return "24000"
+	}
+	return "44100"
+}
+
 // CutAndJoinMP3 extracts keeps from srcPath and joins them into one speech MP3 at destPath.
 func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath string) error {
+	return CutAndJoinMP3WithBitrate(ctx, srcPath, keeps, destPath, DefaultAudioBitrateKbps)
+}
+
+// CutAndJoinMP3WithBitrate extracts keeps from srcPath and joins them into one speech MP3 at destPath.
+func CutAndJoinMP3WithBitrate(ctx context.Context, srcPath string, keeps []Span, destPath string, bitrateKbps int) error {
+	kbps := normalizeBitrateKbps(bitrateKbps)
+	sampleRate := sampleRateForBitrate(kbps)
 	if len(keeps) == 0 {
 		return fmt.Errorf("cut: no keep spans")
 	}
@@ -196,7 +224,7 @@ func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath s
 			continue
 		}
 		part := filepath.Join(work, fmt.Sprintf("keep-%03d.wav", i))
-		cmd := exec.CommandContext(ctx, "ffmpeg", cutSegmentArgs(srcPath, sp, part)...)
+		cmd := exec.CommandContext(ctx, "ffmpeg", cutSegmentArgs(srcPath, sp, sampleRate, part)...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -231,7 +259,7 @@ func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath s
 		"-safe", "0",
 		"-i", listing,
 		"-c:a", "libmp3lame",
-		"-b:a", "96k",
+		"-b:a", fmt.Sprintf("%dk", kbps),
 		tmpPath,
 	)
 	var stderr bytes.Buffer
@@ -248,6 +276,11 @@ func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath s
 
 // CutMP3 extracts one span from srcPath into a mono speech MP3 at destPath.
 func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) error {
+	return CutMP3WithBitrate(ctx, srcPath, span, destPath, DefaultAudioBitrateKbps)
+}
+
+// CutMP3WithBitrate extracts one span from srcPath into a mono speech MP3 at destPath.
+func CutMP3WithBitrate(ctx context.Context, srcPath string, span Span, destPath string, bitrateKbps int) error {
 	if span.End <= span.Start {
 		return fmt.Errorf("cut: invalid span")
 	}
@@ -268,7 +301,7 @@ func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) err
 		}
 	}()
 
-	cmd := exec.CommandContext(ctx, "ffmpeg", cutMP3Args(srcPath, span, tmpPath)...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", cutMP3Args(srcPath, span, bitrateKbps, tmpPath)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -281,7 +314,7 @@ func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) err
 	return nil
 }
 
-func cutSegmentArgs(srcPath string, span Span, outPath string) []string {
+func cutSegmentArgs(srcPath string, span Span, sampleRate, outPath string) []string {
 	return []string{
 		"-hide_banner", "-y",
 		"-ss", fmt.Sprintf("%.3f", span.Start),
@@ -289,12 +322,13 @@ func cutSegmentArgs(srcPath string, span Span, outPath string) []string {
 		"-t", fmt.Sprintf("%.3f", span.End-span.Start),
 		"-vn",
 		"-ac", "1",
-		"-ar", "44100",
+		"-ar", sampleRate,
 		outPath,
 	}
 }
 
-func cutMP3Args(srcPath string, span Span, outPath string) []string {
+func cutMP3Args(srcPath string, span Span, bitrateKbps int, outPath string) []string {
+	kbps := normalizeBitrateKbps(bitrateKbps)
 	return []string{
 		"-hide_banner", "-y",
 		"-ss", fmt.Sprintf("%.3f", span.Start),
@@ -302,9 +336,9 @@ func cutMP3Args(srcPath string, span Span, outPath string) []string {
 		"-t", fmt.Sprintf("%.3f", span.End-span.Start),
 		"-vn",
 		"-ac", "1",
-		"-ar", "44100",
+		"-ar", sampleRateForBitrate(kbps),
 		"-c:a", "libmp3lame",
-		"-b:a", "96k",
+		"-b:a", fmt.Sprintf("%dk", kbps),
 		outPath,
 	}
 }
