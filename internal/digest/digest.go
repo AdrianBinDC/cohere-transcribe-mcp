@@ -633,7 +633,7 @@ func isDottedAcronym(core string) bool {
 		}
 		for i := 0; i < len(p); i++ {
 			c := p[i]
-			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
 				return false
 			}
 		}
