@@ -100,3 +100,72 @@ func TestExportStoresWordsOnMiss(t *testing.T) {
 		t.Fatalf("vtt lint: %v", issues)
 	}
 }
+
+func TestExportProgressCallback(t *testing.T) {
+	src := &countingSource{words: []Word{
+		{Word: "Hello", Start: 0.32, End: 0.6},
+		{Word: "there.", Start: 0.62, End: 1.2},
+	}}
+
+	type progressEvent struct {
+		done, total float64
+		message     string
+	}
+
+	t.Run("emits on cache miss", func(t *testing.T) {
+		var events []progressEvent
+		_, err := Export(context.Background(), ExportRequest{
+			Path:  "clip.wav",
+			Key:   "miss",
+			Model: "cohere-nano",
+			Cache: &memCache{},
+			From:  src,
+			Progress: func(done, total float64, message string) {
+				events = append(events, progressEvent{done: done, total: total, message: message})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 1 || events[0] != (progressEvent{done: 1, total: 1, message: "formatting captions"}) {
+			t.Fatalf("events=%#v", events)
+		}
+	})
+
+	t.Run("does not emit on cache hit", func(t *testing.T) {
+		var events []progressEvent
+		cache := &memCache{words: map[string][]Word{
+			"hit": {{Word: "Hello.", Start: 0.1, End: 0.5}},
+		}}
+		_, err := Export(context.Background(), ExportRequest{
+			Path:  "clip.wav",
+			Key:   "hit",
+			Model: "cohere-nano",
+			Cache: cache,
+			From:  src,
+			Progress: func(done, total float64, message string) {
+				events = append(events, progressEvent{done: done, total: total, message: message})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected 0 events on cache hit, got %#v", events)
+		}
+	})
+
+	t.Run("nil callback safe", func(t *testing.T) {
+		_, err := Export(context.Background(), ExportRequest{
+			Path:     "clip.wav",
+			Key:      "miss-nil",
+			Model:    "cohere-nano",
+			Cache:    &memCache{},
+			From:     src,
+			Progress: nil,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

@@ -481,3 +481,102 @@ func TestSilenceSnapUsesBoundedWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestClipProgressStages(t *testing.T) {
+	type progressEvent struct {
+		done, total float64
+		message     string
+	}
+
+	t.Run("cold query clip", func(t *testing.T) {
+		var events []progressEvent
+		sel := &fakeSelector{
+			choice:  summarizer.ClipChoice{First: 1, Last: 1, Reason: "Match."},
+			verdict: summarizer.ClipVerdict{Match: true, First: 1, Last: 1, Reason: "Verified.", HasRange: true},
+		}
+		_, err := Run(context.Background(), Request{
+			Path:          "episode.wav",
+			ContentHash:   "abc",
+			TranscriptKey: "words-miss",
+			Query:         "Acme submitted a delayed report",
+			Words:         &memWords{},
+			Clips:         &memClips{},
+			Audio:         digest.NewAudioStore(filepath.Join(t.TempDir(), "clips"), 30*time.Minute),
+			ASR:           &fakeASR{data: &digest.TranscriptData{Words: sampleWords(), DurationSeconds: 10}},
+			Selector:      sel,
+			Media:         &fakeMedia{origDuration: 10, cutDuration: 2.4},
+			Progress: func(done, total float64, message string) {
+				events = append(events, progressEvent{done: done, total: total, message: message})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []progressEvent{
+			{0, 5, "resolving clip inputs"},
+			{1, 5, "running ASR for word timestamps"},
+			{2, 5, "selecting clip range"},
+			{3, 5, "verifying clip range"},
+			{4, 5, "cutting clip MP3"},
+			{5, 5, "clip ready"},
+		}
+		if len(events) != len(want) {
+			t.Fatalf("events=%#v want=%#v", events, want)
+		}
+		for i := range want {
+			if events[i] != want[i] {
+				t.Fatalf("event[%d]=%#v want=%#v", i, events[i], want[i])
+			}
+		}
+	})
+
+	t.Run("range clip", func(t *testing.T) {
+		var events []progressEvent
+		start, end := 1.0, 3.0
+		_, err := Run(context.Background(), Request{
+			Path:         "episode.wav",
+			ContentHash:  "abc",
+			StartSeconds: &start,
+			EndSeconds:   &end,
+			Clips:        &memClips{},
+			Audio:        digest.NewAudioStore(filepath.Join(t.TempDir(), "clips"), 30*time.Minute),
+			Media:        &fakeMedia{origDuration: 10, cutDuration: 2.0},
+			Progress: func(done, total float64, message string) {
+				events = append(events, progressEvent{done: done, total: total, message: message})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []progressEvent{
+			{0, 2, "resolving clip inputs"},
+			{1, 2, "cutting clip MP3"},
+			{2, 2, "clip ready"},
+		}
+		if len(events) != len(want) {
+			t.Fatalf("events=%#v want=%#v", events, want)
+		}
+		for i := range want {
+			if events[i] != want[i] {
+				t.Fatalf("event[%d]=%#v want=%#v", i, events[i], want[i])
+			}
+		}
+	})
+
+	t.Run("nil callback safe", func(t *testing.T) {
+		start, end := 1.0, 3.0
+		_, err := Run(context.Background(), Request{
+			Path:         "episode.wav",
+			ContentHash:  "abc",
+			StartSeconds: &start,
+			EndSeconds:   &end,
+			Clips:        &memClips{},
+			Audio:        digest.NewAudioStore(filepath.Join(t.TempDir(), "clips"), 30*time.Minute),
+			Media:        &fakeMedia{origDuration: 10, cutDuration: 2.0},
+			Progress:     nil,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

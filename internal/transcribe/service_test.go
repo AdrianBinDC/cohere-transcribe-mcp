@@ -1142,3 +1142,156 @@ func TestSourceAndContentHashMutualExclusivity(t *testing.T) {
 		t.Fatal("Clip with both source and content_hash should fail")
 	}
 }
+
+func TestCaptionsEmitsProgressOnMiss(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text": "Hello there.",
+			"words": []map[string]any{
+				{"word": "Hello", "start": 0.32, "end": 0.6},
+				{"word": "there.", "start": 0.62, "end": 1.2},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	f := filepath.Join(t.TempDir(), "a.wav")
+	if err := os.WriteFile(f, []byte("RIFF...."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := New(config.Config{
+		BaseURL:       srv.URL,
+		Model:         "cohere-nano",
+		MaxInFlight:   2,
+		HTTPTimeout:   time.Minute,
+		MaxDurationS:  3900,
+		MaxFileSizeMB: 700,
+	}, slog.Default(), &wordMem{})
+	svc.client.HTTPClient = srv.Client()
+
+	var mu sync.Mutex
+	var msgs []string
+	_, err := svc.Captions(context.Background(), Request{
+		Source: f,
+		OnProgress: func(_, _ float64, message string) {
+			mu.Lock()
+			msgs = append(msgs, message)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"resolving audio source",
+		"transcribing 1 chunk(s)",
+		"transcribed chunk 1/1",
+		"formatting captions",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(msgs) != len(want) {
+		t.Fatalf("msgs=%#v want=%#v", msgs, want)
+	}
+	for i := range want {
+		if msgs[i] != want[i] {
+			t.Fatalf("msg[%d]=%q want=%q", i, msgs[i], want[i])
+		}
+	}
+}
+
+func TestClipEmitsProgressOnColdQuery(t *testing.T) {
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "Welcome back. Battery costs fell again.",
+			"duration": 8.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "Welcome", "start": 0.0, "end": 0.4},
+				{"word": "back.", "start": 0.5, "end": 1.0},
+				{"word": "Battery", "start": 5.0, "end": 5.5},
+				{"word": "costs", "start": 5.6, "end": 6.0},
+				{"word": "fell", "start": 6.1, "end": 6.4},
+				{"word": "again.", "start": 6.5, "end": 7.0},
+			},
+		})
+	}))
+	defer asrSrv.Close()
+
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		content := `{"first":1,"last":1,"reason":"Matches query."}`
+		if len(body.Messages) > 1 && strings.Contains(body.Messages[1].Content, "candidate clip") {
+			content = `{"match":true,"first":1,"last":1,"reason":"Verified."}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+	}))
+	defer sumSrv.Close()
+
+	f := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(f, []byte("RIFF...."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := New(config.Config{
+		BaseURL:               asrSrv.URL,
+		Model:                 "cohere-nano",
+		MaxInFlight:           2,
+		HTTPTimeout:           time.Minute,
+		MaxDurationS:          3900,
+		MaxFileSizeMB:         700,
+		SummarizerBaseURL:     sumSrv.URL,
+		SummarizerModel:       "local-llm",
+		DigestAudioDir:        filepath.Join(t.TempDir(), "audio"),
+		DigestAudioTTLMinutes: 30,
+	}, slog.Default(), newMemMetaStore())
+	svc.client.HTTPClient = asrSrv.Client()
+	svc.summarizer = &summarizer.Client{BaseURL: sumSrv.URL, Model: "local-llm", HTTPClient: sumSrv.Client()}
+	svc.clipMediaOps = &stubClipMedia{}
+
+	var mu sync.Mutex
+	var msgs []string
+	_, err := svc.Clip(context.Background(), ClipRequest{
+		Source:        f,
+		Query:         "Battery costs fell again",
+		SnapToSilence: false,
+		OnProgress: func(_, _ float64, message string) {
+			mu.Lock()
+			msgs = append(msgs, message)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"resolving audio source",
+		"resolving clip inputs",
+		"running ASR for word timestamps",
+		"selecting clip range",
+		"verifying clip range",
+		"cutting clip MP3",
+		"clip ready",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(msgs) != len(want) {
+		t.Fatalf("msgs=%#v want=%#v", msgs, want)
+	}
+	for i := range want {
+		if msgs[i] != want[i] {
+			t.Fatalf("msg[%d]=%q want=%q", i, msgs[i], want[i])
+		}
+	}
+}

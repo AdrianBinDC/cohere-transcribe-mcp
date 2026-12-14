@@ -55,6 +55,7 @@ type ClipRequest struct {
 	PadBeforeS      float64
 	PadAfterS       float64
 	SnapToSilence   bool
+	OnProgress      Progress
 }
 
 // DigestRequest is the MCP tool input for digest.
@@ -138,16 +139,17 @@ type fileWords struct {
 }
 
 func (f fileWords) Words(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
-	return f.svc.wordsForFile(ctx, path, model, language, transcriptMode)
+	return f.svc.wordsForFile(ctx, path, model, language, transcriptMode, nil)
 }
 
 func (f fileWords) TranscribeVerbose(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
-	return f.svc.verboseForFile(ctx, path, model, language, transcriptMode)
+	return f.svc.verboseForFile(ctx, path, model, language, transcriptMode, nil)
 }
 
 type lazyWordSource struct {
-	svc  *Service
-	prep *preparedSource
+	svc        *Service
+	prep       *preparedSource
+	onProgress Progress
 }
 
 func (l lazyWordSource) Words(ctx context.Context, _, model, language, transcriptMode string) ([]captions.Word, error) {
@@ -155,7 +157,7 @@ func (l lazyWordSource) Words(ctx context.Context, _, model, language, transcrip
 	if err != nil {
 		return nil, err
 	}
-	return l.svc.wordsForFile(ctx, path, model, language, transcriptMode)
+	return l.svc.wordsForFile(ctx, path, model, language, transcriptMode, l.onProgress)
 }
 
 type transcriptCacheAdapter struct {
@@ -192,15 +194,15 @@ func (a transcriptCacheAdapter) PutTranscript(ctx context.Context, key, text str
 	})
 }
 
-func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
-	res, err := s.verboseForFile(ctx, path, model, language, transcriptMode)
+func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress) ([]captions.Word, error) {
+	res, err := s.verboseForFile(ctx, path, model, language, transcriptMode, onProgress)
 	if err != nil {
 		return nil, err
 	}
 	return res.Words, nil
 }
 
-func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
+func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress) (*digest.TranscriptData, error) {
 	probe, err := media.ProbeFile(ctx, path)
 	if err != nil {
 		probe = &media.Probe{}
@@ -208,6 +210,7 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 	files := []string{path}
 	var cleanup string
 	if media.NeedsSplit(probe, s.cfg.MaxDurationS, s.cfg.MaxFileSizeMB) {
+		reportProgress(onProgress, 0, 0, "splitting long audio")
 		dir, err := os.MkdirTemp("", "ctm-caption-split-*")
 		if err != nil {
 			return nil, fmt.Errorf("split: %w", err)
@@ -223,7 +226,8 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 	if cleanup != "" {
 		defer func() { _ = os.RemoveAll(cleanup) }()
 	}
-	return s.verboseFiles(ctx, files, model, language, transcriptMode, probe, nil)
+	reportProgress(onProgress, 0, float64(len(files)), fmt.Sprintf("transcribing %d chunk(s)", len(files)))
+	return s.verboseFiles(ctx, files, model, language, transcriptMode, probe, onProgress)
 }
 
 func (s *Service) verboseFiles(ctx context.Context, files []string, model, language, transcriptMode string, probe *media.Probe, onProgress Progress) (*digest.TranscriptData, error) {
@@ -389,6 +393,7 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 	if model == "" {
 		model = s.cfg.Model
 	}
+	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 	prep, err := s.prepareSource(ctx, "clip", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "stage", "resolve", "err", err)
@@ -442,6 +447,7 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		Selector:             selector,
 		Media:                s.clipMediaOps,
 		Log:                  s.log,
+		Progress:             clip.Progress(req.OnProgress),
 	})
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "err", err)
@@ -486,6 +492,7 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 	if model == "" {
 		model = s.cfg.Model
 	}
+	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 	prep, err := s.prepareSource(ctx, "captions", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		return nil, err
@@ -503,7 +510,8 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 		Language:       req.Language,
 		TranscriptMode: req.TranscriptMode,
 		Cache:          s.wordCacheFor(contentHash),
-		From:           lazyWordSource{svc: s, prep: prep},
+		From:           lazyWordSource{svc: s, prep: prep, onProgress: req.OnProgress},
+		Progress:       captions.Progress(req.OnProgress),
 	})
 }
 
