@@ -1038,7 +1038,7 @@ func TestDigestByContentHashExpiredMP3RebuildsAndDetectsDAI(t *testing.T) {
 	defer asrSrv.Close()
 
 	var sumCalls atomic.Int32
-	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := sumCalls.Add(1)
 		content := "Full summary of Episode 42."
 		if n == 2 {
