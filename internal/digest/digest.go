@@ -8,9 +8,12 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
@@ -103,20 +106,31 @@ type CacheHits struct {
 	Audio              bool `json:"audio"`
 }
 
+// StageTimings captures wall-clock durations (ms) for digest pipeline stages.
+type StageTimings struct {
+	ASRMs         int64
+	FullSummaryMs int64
+	KeepRangesMs  int64
+	SilenceMs     int64
+	AudioCutMs    int64
+	AbbrevMs      int64
+}
+
 // Result is returned by the digest MCP tool.
 type Result struct {
-	FullSummary                string      `json:"full_summary"`
-	AbbreviatedSummary         string      `json:"abbreviated_summary"`
-	AudioPath                  string      `json:"audio_path"`
-	AudioExpiresAt             string      `json:"audio_expires_at"`
-	OriginalDurationSeconds    float64     `json:"original_duration_seconds"`
-	AbbreviatedDurationSeconds float64     `json:"abbreviated_duration_seconds"`
-	RemovedDurationSeconds     float64     `json:"removed_duration_seconds"`
-	KeepRanges                 []KeepRange `json:"keep_ranges"`
-	ContentHash                string      `json:"content_hash,omitempty"`
-	Model                      string      `json:"model"`
-	SummarizerModel            string      `json:"summarizer_model"`
-	CacheHits                  CacheHits   `json:"cache_hits"`
+	FullSummary                string       `json:"full_summary"`
+	AbbreviatedSummary         string       `json:"abbreviated_summary"`
+	AudioPath                  string       `json:"audio_path"`
+	AudioExpiresAt             string       `json:"audio_expires_at"`
+	OriginalDurationSeconds    float64      `json:"original_duration_seconds"`
+	AbbreviatedDurationSeconds float64      `json:"abbreviated_duration_seconds"`
+	RemovedDurationSeconds     float64      `json:"removed_duration_seconds"`
+	KeepRanges                 []KeepRange  `json:"keep_ranges"`
+	ContentHash                string       `json:"content_hash,omitempty"`
+	Model                      string       `json:"model"`
+	SummarizerModel            string       `json:"summarizer_model"`
+	CacheHits                  CacheHits    `json:"cache_hits"`
+	Timings                    StageTimings `json:"-"`
 }
 
 // Progress reports coarse digest stages to the MCP client (optional).
@@ -201,11 +215,15 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
+	var timings StageTimings
 	var transcriptText string
 	origDur := req.KnownDurationSeconds
 	var words []captions.Word
 	audioSrcPath := strings.TrimSpace(req.Path)
+	var audioMu sync.Mutex
 	ensureAudioPath := func(ctx context.Context) (string, error) {
+		audioMu.Lock()
+		defer audioMu.Unlock()
 		if audioSrcPath != "" {
 			return audioSrcPath, nil
 		}
@@ -249,7 +267,9 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 			if aerr != nil {
 				return nil, aerr
 			}
+			asrStart := time.Now()
 			verbose, err := req.ASR.TranscribeVerbose(ctx, srcPath, req.Model, req.Language, req.TranscriptMode)
+			timings.ASRMs = time.Since(asrStart).Milliseconds()
 			if err != nil {
 				return nil, err
 			}
@@ -307,13 +327,44 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
+	// Start silence detection concurrently with FullSummary + ChooseKeepRanges when
+	// the audio file is already local and keep ranges still need to be resolved.
+	type silenceResult struct {
+		spans []media.Span
+		ms    int64
+	}
+	var silenceCh chan silenceResult
+	var silCtx context.Context
+	var cancelSilence context.CancelFunc
+	var silenceWG sync.WaitGroup
+	audioMu.Lock()
+	localAudioPath := audioSrcPath
+	audioMu.Unlock()
+	if !hits.KeepRanges && localAudioPath != "" {
+		silCtx, cancelSilence = context.WithCancel(ctx)
+		defer func() {
+			cancelSilence()
+			silenceWG.Wait()
+		}()
+		silenceCh = make(chan silenceResult, 1)
+		silenceWG.Add(1)
+		go func(p string) {
+			defer silenceWG.Done()
+			sStart := time.Now()
+			spans, _ := ops.DetectSilence(silCtx, p)
+			silenceCh <- silenceResult{spans: spans, ms: time.Since(sStart).Milliseconds()}
+		}(localAudioPath)
+	}
+
 	// Step 5: Full summary of original transcript (unless cached).
 	if !hits.FullSummary {
 		if strings.TrimSpace(transcriptText) == "" {
 			return nil, fmt.Errorf("digest: empty transcript")
 		}
 		report(2, "summarizing full transcript")
+		fsStart := time.Now()
 		summary, err := req.Summarizer.FullSummary(ctx, sumModel, transcriptText)
+		timings.FullSummaryMs = time.Since(fsStart).Milliseconds()
 		if err != nil {
 			return nil, err
 		}
@@ -328,14 +379,22 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		if len(sents) == 0 {
 			return nil, fmt.Errorf("digest: no sentences available from word timestamps")
 		}
+		krStart := time.Now()
 		selections, err := req.Summarizer.ChooseKeepRanges(ctx, sumModel, rec.FullSummary, sents)
+		timings.KeepRangesMs = time.Since(krStart).Milliseconds()
 		if err != nil {
 			return nil, err
 		}
 		// Silence detection is best-effort; fallback to word-time edges when unavailable.
 		var silence []media.Span
-		if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+		if silenceCh != nil {
+			res := <-silenceCh
+			silence = res.spans
+			timings.SilenceMs = res.ms
+		} else if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+			sStart := time.Now()
 			silence, _ = ops.DetectSilence(ctx, srcPath)
+			timings.SilenceMs = time.Since(sStart).Milliseconds()
 		}
 		keeps := ResolveKeepRanges(selections, sents, silence, origDur)
 		if len(keeps) == 0 {
@@ -345,42 +404,111 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		saveRecord()
 	}
 
-	// Step 8: Short-lived MP3 lookup or cut-and-join rebuild.
+	// Step 8 & 9: Short-lived MP3 lookup/cut-and-join and abbreviated summary (parallel when both miss).
 	audioPath, expiresAt, audioHit := req.Audio.Lookup(digestKey)
 	if audioHit {
 		hits.Audio = true
-	} else {
+	}
+
+	abbrevDur := sumKeepDuration(rec.KeepRanges)
+	var probedDur float64
+
+	switch {
+	case !audioHit && !hits.AbbreviatedSummary:
+		kept := KeptText(words, rec.KeepRanges)
+		if strings.TrimSpace(kept) == "" {
+			kept = transcriptText
+		}
+		report(4, "cutting abbreviated MP3 and writing abbreviated summary")
+		g, gctx := errgroup.WithContext(ctx)
+		var cutPath string
+		var cutExpires time.Time
+		var cutMS int64
+		var shortSummary string
+		var abbrevMS int64
+
+		g.Go(func() error {
+			srcPath, aerr := ensureAudioPath(gctx)
+			if aerr != nil {
+				return aerr
+			}
+			dest := req.Audio.Path(digestKey)
+			cStart := time.Now()
+			if err := ops.CutAndJoinMP3(gctx, srcPath, ToMediaSpans(rec.KeepRanges), dest); err != nil {
+				return err
+			}
+			cutMS = time.Since(cStart).Milliseconds()
+			cutPath = dest
+			cutExpires = req.Audio.ExpiresAt(dest)
+			if p, perr := ops.Probe(gctx, dest); perr == nil && p != nil && p.DurationS > 0 {
+				probedDur = p.DurationS
+			}
+			return nil
+		})
+		g.Go(func() error {
+			aStart := time.Now()
+			s, err := req.Summarizer.AbbreviatedSummary(gctx, sumModel, kept)
+			abbrevMS = time.Since(aStart).Milliseconds()
+			if err != nil {
+				return err
+			}
+			shortSummary = strings.TrimSpace(s)
+			return nil
+		})
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		audioPath = cutPath
+		expiresAt = cutExpires
+		timings.AudioCutMs = cutMS
+		timings.AbbrevMs = abbrevMS
+		rec.AbbreviatedSummary = shortSummary
+		saveRecord()
+
+	case !audioHit:
 		report(4, "cutting abbreviated MP3")
 		srcPath, aerr := ensureAudioPath(ctx)
 		if aerr != nil {
 			return nil, aerr
 		}
 		dest := req.Audio.Path(digestKey)
+		cStart := time.Now()
 		if err := ops.CutAndJoinMP3(ctx, srcPath, ToMediaSpans(rec.KeepRanges), dest); err != nil {
 			return nil, err
 		}
+		timings.AudioCutMs = time.Since(cStart).Milliseconds()
 		audioPath = dest
 		expiresAt = req.Audio.ExpiresAt(dest)
-	}
+		if p, perr := ops.Probe(ctx, audioPath); perr == nil && p != nil && p.DurationS > 0 {
+			probedDur = p.DurationS
+		}
 
-	// Step 9: Abbreviated summary of kept text (unless cached).
-	if !hits.AbbreviatedSummary {
+	case !hits.AbbreviatedSummary:
 		report(5, "writing abbreviated summary")
 		kept := KeptText(words, rec.KeepRanges)
 		if strings.TrimSpace(kept) == "" {
 			kept = transcriptText
 		}
+		aStart := time.Now()
 		shortSummary, err := req.Summarizer.AbbreviatedSummary(ctx, sumModel, kept)
+		timings.AbbrevMs = time.Since(aStart).Milliseconds()
 		if err != nil {
 			return nil, err
 		}
 		rec.AbbreviatedSummary = strings.TrimSpace(shortSummary)
 		saveRecord()
+		if p, perr := ops.Probe(ctx, audioPath); perr == nil && p != nil && p.DurationS > 0 {
+			probedDur = p.DurationS
+		}
+
+	default:
+		if p, perr := ops.Probe(ctx, audioPath); perr == nil && p != nil && p.DurationS > 0 {
+			probedDur = p.DurationS
+		}
 	}
 
-	abbrevDur := sumKeepDuration(rec.KeepRanges)
-	if p, perr := ops.Probe(ctx, audioPath); perr == nil && p != nil && p.DurationS > 0 {
-		abbrevDur = p.DurationS
+	if probedDur > 0 {
+		abbrevDur = probedDur
 	}
 	removedDur := origDur - abbrevDur
 	if removedDur < 0 {
@@ -400,6 +528,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		Model:                      req.Model,
 		SummarizerModel:            sumModel,
 		CacheHits:                  hits,
+		Timings:                    timings,
 	}, nil
 }
 

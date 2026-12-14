@@ -521,3 +521,178 @@ func TestBuildSentencesAbbreviationsAndDecimals(t *testing.T) {
 		})
 	}
 }
+
+type parallelTestMedia struct {
+	fakeMedia
+	onDetectSilence func(ctx context.Context)
+	onCut           func(ctx context.Context)
+}
+
+func (m *parallelTestMedia) DetectSilence(ctx context.Context, path string) ([]media.Span, error) {
+	if m.onDetectSilence != nil {
+		m.onDetectSilence(ctx)
+	}
+	return m.fakeMedia.DetectSilence(ctx, path)
+}
+
+func (m *parallelTestMedia) CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error {
+	if m.onCut != nil {
+		m.onCut(ctx)
+	}
+	return m.fakeMedia.CutAndJoinMP3(ctx, srcPath, keeps, destPath)
+}
+
+type parallelTestSummarizer struct {
+	fakeSummarizer
+	onFull   func(ctx context.Context) error
+	onAbbrev func(ctx context.Context) error
+}
+
+func (s *parallelTestSummarizer) FullSummary(ctx context.Context, model, transcript string) (string, error) {
+	if s.onFull != nil {
+		if err := s.onFull(ctx); err != nil {
+			return "", err
+		}
+	}
+	return s.fakeSummarizer.FullSummary(ctx, model, transcript)
+}
+
+func (s *parallelTestSummarizer) AbbreviatedSummary(ctx context.Context, model, kept string) (string, error) {
+	if s.onAbbrev != nil {
+		if err := s.onAbbrev(ctx); err != nil {
+			return "", err
+		}
+	}
+	return s.fakeSummarizer.AbbreviatedSummary(ctx, model, kept)
+}
+
+func TestRunParallelStagesAndTimings(t *testing.T) {
+	audioDir := t.TempDir()
+	srcFile := filepath.Join(t.TempDir(), "ep.mp3")
+	if err := os.WriteFile(srcFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	silenceStarted := make(chan struct{})
+	fullSawSilence := make(chan bool, 1)
+	cutStarted := make(chan struct{})
+	abbrevSawCut := make(chan bool, 1)
+
+	med := &parallelTestMedia{
+		fakeMedia: fakeMedia{origDuration: 10, cutDuration: 4},
+		onDetectSilence: func(_ context.Context) {
+			close(silenceStarted)
+		},
+		onCut: func(_ context.Context) {
+			close(cutStarted)
+		},
+	}
+	sum := &parallelTestSummarizer{
+		fakeSummarizer: fakeSummarizer{
+			model:      "test-llm",
+			fullText:   "Full summary.",
+			abbrevText: "Short summary.",
+			selections: []summarizer.KeepSelection{{First: 0, Last: 0, HasIndices: true, Reason: "keep"}},
+		},
+		onFull: func(ctx context.Context) error {
+			select {
+			case <-silenceStarted:
+				fullSawSilence <- true
+			case <-time.After(2 * time.Second):
+				fullSawSilence <- false
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		},
+		onAbbrev: func(ctx context.Context) error {
+			select {
+			case <-cutStarted:
+				abbrevSawCut <- true
+			case <-time.After(2 * time.Second):
+				abbrevSawCut <- false
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+
+	res, err := Run(context.Background(), Request{
+		Path:          srcFile,
+		ContentHash:   "hash-parallel",
+		TranscriptKey: "tkey-parallel",
+		Model:         "cohere-nano",
+		Transcripts:   &memTranscripts{},
+		Words:         &memWords{},
+		Digests:       &memDigests{},
+		Audio:         NewAudioStore(audioDir, 30*time.Minute),
+		ASR:           &fakeASR{data: &TranscriptData{Text: "Hello world.", DurationSeconds: 10, Words: sampleWords()}},
+		Summarizer:    sum,
+		Media:         med,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !<-fullSawSilence {
+		t.Fatal("expected DetectSilence to run concurrently with FullSummary")
+	}
+	if !<-abbrevSawCut {
+		t.Fatal("expected CutAndJoinMP3 to run concurrently with AbbreviatedSummary")
+	}
+	if res.Timings.ASRMs < 0 || res.Timings.FullSummaryMs < 0 || res.Timings.KeepRangesMs < 0 ||
+		res.Timings.SilenceMs < 0 || res.Timings.AudioCutMs < 0 || res.Timings.AbbrevMs < 0 {
+		t.Fatalf("unexpected negative stage timing: %+v", res.Timings)
+	}
+}
+
+func TestRunCancelsSilenceOnSummaryError(t *testing.T) {
+	audioDir := t.TempDir()
+	srcFile := filepath.Join(t.TempDir(), "ep.mp3")
+	if err := os.WriteFile(srcFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	silenceCancelled := make(chan bool, 1)
+	silenceStarted := make(chan struct{})
+	med := &parallelTestMedia{
+		fakeMedia: fakeMedia{origDuration: 10, cutDuration: 4},
+		onDetectSilence: func(ctx context.Context) {
+			close(silenceStarted)
+			<-ctx.Done()
+			silenceCancelled <- true
+		},
+	}
+	sum := &parallelTestSummarizer{
+		fakeSummarizer: fakeSummarizer{model: "test-llm"},
+		onFull: func(_ context.Context) error {
+			<-silenceStarted
+			return errors.New("boom")
+		},
+	}
+
+	_, err := Run(context.Background(), Request{
+		Path:          srcFile,
+		ContentHash:   "hash-cancel",
+		TranscriptKey: "tkey-cancel",
+		Model:         "cohere-nano",
+		Transcripts:   &memTranscripts{},
+		Words:         &memWords{},
+		Digests:       &memDigests{},
+		Audio:         NewAudioStore(audioDir, 30*time.Minute),
+		ASR:           &fakeASR{data: &TranscriptData{Text: "Hello world.", DurationSeconds: 10, Words: sampleWords()}},
+		Summarizer:    sum,
+		Media:         med,
+	})
+	if err == nil {
+		t.Fatal("expected error from FullSummary")
+	}
+	select {
+	case got := <-silenceCancelled:
+		if !got {
+			t.Fatal("expected silence goroutine cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for silence goroutine cancellation")
+	}
+}
