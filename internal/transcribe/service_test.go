@@ -861,3 +861,284 @@ func TestVerboseFilesCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestContentHashReturnedAndReusedWithoutHTTP(t *testing.T) {
+	var audioHits atomic.Int32
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		audioHits.Add(1)
+		_, _ = w.Write([]byte("RIFF-episode-42-bytes"))
+	}))
+	defer audioSrv.Close()
+
+	var asrCalls atomic.Int32
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asrCalls.Add(1)
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "Welcome back. Battery costs fell again.",
+			"duration": 10.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "Welcome", "start": 0.0, "end": 0.4},
+				{"word": "back.", "start": 0.5, "end": 1.0},
+				{"word": "Battery", "start": 5.0, "end": 5.5},
+				{"word": "costs", "start": 5.6, "end": 6.0},
+				{"word": "fell", "start": 6.1, "end": 6.4},
+				{"word": "again.", "start": 6.5, "end": 7.0},
+			},
+		})
+	}))
+	defer asrSrv.Close()
+
+	var sumCalls atomic.Int32
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := sumCalls.Add(1)
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		content := "Full summary of Episode 42."
+		if n == 2 || (len(body.Messages) > 1 && strings.Contains(body.Messages[1].Content, "Numbered sentences")) {
+			content = `{"keep":[{"first":1,"last":1,"reason":"Main claim."}]}`
+		} else if n >= 3 {
+			content = "Abbreviated summary of kept claims."
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+	}))
+	defer sumSrv.Close()
+
+	store := newMemMetaStore()
+	cfg := config.Config{
+		BaseURL:               asrSrv.URL,
+		Model:                 "cohere-nano",
+		MaxInFlight:           2,
+		HTTPTimeout:           time.Minute,
+		MaxDurationS:          3900,
+		MaxFileSizeMB:         700,
+		SummarizerBaseURL:     sumSrv.URL,
+		SummarizerModel:       "local-llm",
+		DigestAudioDir:        filepath.Join(t.TempDir(), "audio"),
+		DigestAudioTTLMinutes: 30,
+		AllowPrivateURLs:      true,
+	}
+	svc := New(cfg, slog.Default(), store)
+	svc.client.HTTPClient = asrSrv.Client()
+	svc.summarizer = &summarizer.Client{BaseURL: sumSrv.URL, Model: "local-llm", HTTPClient: sumSrv.Client()}
+	svc.mediaOps = &stubMediaOps{}
+	svc.clipMediaOps = &stubClipMedia{}
+
+	ctx := context.Background()
+	audioURL := audioSrv.URL + "/episode-42.mp3"
+
+	// 1. transcribe: cold by URL, warm by content_hash -> 0 extra HTTP requests.
+	tr1, err := svc.Run(ctx, Request{Source: audioURL})
+	if err != nil {
+		t.Fatalf("Run cold: %v", err)
+	}
+	if tr1.ContentHash == "" || audioHits.Load() != 1 {
+		t.Fatalf("tr1=%+v audioHits=%d", tr1, audioHits.Load())
+	}
+	hash := tr1.ContentHash
+	tr2, err := svc.Run(ctx, Request{ContentHash: hash})
+	if err != nil {
+		t.Fatalf("Run by hash: %v", err)
+	}
+	if !tr2.CacheHit || tr2.ContentHash != hash || audioHits.Load() != 1 {
+		t.Fatalf("tr2=%+v audioHits=%d", tr2, audioHits.Load())
+	}
+
+	// 2. captions: cold by URL, warm by content_hash -> 0 extra HTTP requests.
+	cap1, err := svc.Captions(ctx, Request{Source: audioURL})
+	if err != nil {
+		t.Fatalf("Captions cold: %v", err)
+	}
+	if cap1.ContentHash != hash || audioHits.Load() != 2 {
+		t.Fatalf("cap1=%+v audioHits=%d", cap1, audioHits.Load())
+	}
+	cap2, err := svc.Captions(ctx, Request{ContentHash: hash})
+	if err != nil {
+		t.Fatalf("Captions by hash: %v", err)
+	}
+	if !cap2.CacheHit || cap2.ContentHash != hash || audioHits.Load() != 2 {
+		t.Fatalf("cap2=%+v audioHits=%d", cap2, audioHits.Load())
+	}
+
+	// 3. digest: cold by URL, warm by content_hash -> 0 extra HTTP requests.
+	dig1, err := svc.Digest(ctx, DigestRequest{Source: audioURL})
+	if err != nil {
+		t.Fatalf("Digest cold: %v", err)
+	}
+	if dig1.ContentHash != hash || audioHits.Load() != 3 {
+		t.Fatalf("dig1=%+v audioHits=%d", dig1, audioHits.Load())
+	}
+	dig2, err := svc.Digest(ctx, DigestRequest{ContentHash: hash})
+	if err != nil {
+		t.Fatalf("Digest by hash: %v", err)
+	}
+	if !dig2.CacheHits.FullSummary || !dig2.CacheHits.KeepRanges || !dig2.CacheHits.AbbreviatedSummary || !dig2.CacheHits.Audio {
+		t.Fatalf("expected full digest cache hits: %+v", dig2.CacheHits)
+	}
+	if dig2.ContentHash != hash || audioHits.Load() != 3 {
+		t.Fatalf("dig2=%+v audioHits=%d", dig2, audioHits.Load())
+	}
+
+	// 4. clip: cold by URL, warm by content_hash -> 0 extra HTTP requests.
+	start, end := 1.0, 4.0
+	cl1, err := svc.Clip(ctx, ClipRequest{Source: audioURL, StartSeconds: &start, EndSeconds: &end, SnapToSilence: false})
+	if err != nil {
+		t.Fatalf("Clip cold: %v", err)
+	}
+	if cl1.ContentHash != hash || audioHits.Load() != 4 {
+		t.Fatalf("cl1=%+v audioHits=%d", cl1, audioHits.Load())
+	}
+	cl2, err := svc.Clip(ctx, ClipRequest{ContentHash: hash, StartSeconds: &start, EndSeconds: &end, SnapToSilence: false})
+	if err != nil {
+		t.Fatalf("Clip by hash: %v", err)
+	}
+	if !cl2.CacheHits.Clip || !cl2.CacheHits.Audio || cl2.ContentHash != hash || audioHits.Load() != 4 {
+		t.Fatalf("cl2=%+v audioHits=%d", cl2, audioHits.Load())
+	}
+}
+
+func TestDigestByContentHashExpiredMP3RebuildsAndDetectsDAI(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	var audioHits atomic.Int32
+	var body atomic.Value
+	body.Store([]byte("RIFF-digest-v1"))
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		audioHits.Add(1)
+		_, _ = w.Write(body.Load().([]byte))
+	}))
+	defer audioSrv.Close()
+
+	var asrCalls atomic.Int32
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asrCalls.Add(1)
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "Welcome back. Battery costs fell again.",
+			"duration": 10.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "Welcome", "start": 0.0, "end": 0.4},
+				{"word": "back.", "start": 0.5, "end": 1.0},
+				{"word": "Battery", "start": 5.0, "end": 5.5},
+				{"word": "costs", "start": 5.6, "end": 6.0},
+				{"word": "fell", "start": 6.1, "end": 6.4},
+				{"word": "again.", "start": 6.5, "end": 7.0},
+			},
+		})
+	}))
+	defer asrSrv.Close()
+
+	var sumCalls atomic.Int32
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := sumCalls.Add(1)
+		content := "Full summary of Episode 42."
+		if n == 2 {
+			content = `{"keep":[{"first":1,"last":1,"reason":"Main claim."}]}`
+		} else if n >= 3 {
+			content = "Abbreviated summary of kept claims."
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+	}))
+	defer sumSrv.Close()
+
+	store := newMemMetaStore()
+	cfg := config.Config{
+		BaseURL:               asrSrv.URL,
+		Model:                 "cohere-nano",
+		MaxInFlight:           2,
+		HTTPTimeout:           time.Minute,
+		MaxDurationS:          3900,
+		MaxFileSizeMB:         700,
+		SummarizerBaseURL:     sumSrv.URL,
+		SummarizerModel:       "local-llm",
+		DigestAudioDir:        filepath.Join(t.TempDir(), "digest"),
+		DigestAudioTTLMinutes: 30,
+		AllowPrivateURLs:      true,
+	}
+	svc := New(cfg, slog.Default(), store)
+	svc.client.HTTPClient = asrSrv.Client()
+	svc.summarizer = &summarizer.Client{BaseURL: sumSrv.URL, Model: "local-llm", HTTPClient: sumSrv.Client()}
+	svc.audioStore.Now = clock
+	stubMedia := &stubMediaOps{now: clock}
+	svc.mediaOps = stubMedia
+
+	ctx := context.Background()
+	first, err := svc.Digest(ctx, DigestRequest{Source: audioSrv.URL + "/ep.mp3"})
+	if err != nil {
+		t.Fatalf("first digest: %v", err)
+	}
+	hash := first.ContentHash
+	if hash == "" || audioHits.Load() != 1 || asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 1 {
+		t.Fatalf("cold state mismatch: hash=%q hits=%d asr=%d sum=%d cut=%d", hash, audioHits.Load(), asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
+	}
+
+	// Expire MP3: re-downloads once, rebuilds MP3 only (0 ASR, 0 LLM).
+	now = now.Add(31 * time.Minute)
+	rebuilt, err := svc.Digest(ctx, DigestRequest{ContentHash: hash})
+	if err != nil {
+		t.Fatalf("rebuild digest: %v", err)
+	}
+	if rebuilt.CacheHits.Audio || !rebuilt.CacheHits.FullSummary || !rebuilt.CacheHits.KeepRanges || !rebuilt.CacheHits.AbbreviatedSummary {
+		t.Fatalf("unexpected rebuild cache hits: %+v", rebuilt.CacheHits)
+	}
+	if audioHits.Load() != 2 || asrCalls.Load() != 1 || sumCalls.Load() != 3 || stubMedia.cutCalls != 2 {
+		t.Fatalf("rebuild counts: hits=%d asr=%d sum=%d cut=%d", audioHits.Load(), asrCalls.Load(), sumCalls.Load(), stubMedia.cutCalls)
+	}
+
+	// Expire MP3 again and change bytes at source URL -> DAI guard fails with ErrContentChanged, no cut.
+	now = now.Add(31 * time.Minute)
+	body.Store([]byte("RIFF-digest-v2-dai"))
+	_, err = svc.Digest(ctx, DigestRequest{ContentHash: hash})
+	if !errors.Is(err, ErrContentChanged) {
+		t.Fatalf("expected ErrContentChanged, got %v", err)
+	}
+	if stubMedia.cutCalls != 2 {
+		t.Fatalf("expected no cut on DAI mismatch, cutCalls=%d", stubMedia.cutCalls)
+	}
+}
+
+func TestSourceAndContentHashMutualExclusivity(t *testing.T) {
+	svc := New(config.Config{
+		Model:          "cohere-nano",
+		MaxInFlight:    1,
+		DigestAudioDir: t.TempDir(),
+	}, slog.Default(), newMemMetaStore())
+	ctx := context.Background()
+	start, end := 1.0, 2.0
+
+	if _, err := svc.Run(ctx, Request{}); err == nil {
+		t.Fatal("Run with neither source nor content_hash should fail")
+	}
+	if _, err := svc.Run(ctx, Request{Source: "a.mp3", ContentHash: "abc"}); err == nil {
+		t.Fatal("Run with both source and content_hash should fail")
+	}
+	if _, err := svc.Captions(ctx, Request{}); err == nil {
+		t.Fatal("Captions with neither source nor content_hash should fail")
+	}
+	if _, err := svc.Captions(ctx, Request{Source: "a.mp3", ContentHash: "abc"}); err == nil {
+		t.Fatal("Captions with both source and content_hash should fail")
+	}
+	if _, err := svc.Digest(ctx, DigestRequest{}); err == nil {
+		t.Fatal("Digest with neither source nor content_hash should fail")
+	}
+	if _, err := svc.Digest(ctx, DigestRequest{Source: "a.mp3", ContentHash: "abc"}); err == nil {
+		t.Fatal("Digest with both source and content_hash should fail")
+	}
+	if _, err := svc.Clip(ctx, ClipRequest{StartSeconds: &start, EndSeconds: &end}); err == nil {
+		t.Fatal("Clip with neither source nor content_hash should fail")
+	}
+	if _, err := svc.Clip(ctx, ClipRequest{Source: "a.mp3", ContentHash: "abc", StartSeconds: &start, EndSeconds: &end}); err == nil {
+		t.Fatal("Clip with both source and content_hash should fail")
+	}
+}

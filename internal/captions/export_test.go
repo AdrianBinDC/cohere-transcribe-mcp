@@ -41,14 +41,18 @@ func TestExportReusesCachedWords(t *testing.T) {
 	}}
 	src := &countingSource{words: []Word{{Word: "nope.", Start: 0, End: 1}}}
 	got, err := Export(context.Background(), ExportRequest{
-		Path:  "unused.wav",
-		Key:   "abc",
-		Model: "cohere-nano",
-		Cache: cache,
-		From:  src,
+		Path:        "unused.wav",
+		ContentHash: "hash-abc",
+		Key:         "abc",
+		Model:       "cohere-nano",
+		Cache:       cache,
+		From:        src,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got.ContentHash != "hash-abc" {
+		t.Fatalf("content_hash=%q", got.ContentHash)
 	}
 	if src.calls != 0 {
 		t.Fatalf("timestamp requests=%d", src.calls)

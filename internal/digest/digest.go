@@ -111,6 +111,7 @@ type Result struct {
 	AbbreviatedDurationSeconds float64     `json:"abbreviated_duration_seconds"`
 	RemovedDurationSeconds     float64     `json:"removed_duration_seconds"`
 	KeepRanges                 []KeepRange `json:"keep_ranges"`
+	ContentHash                string      `json:"content_hash,omitempty"`
 	Model                      string      `json:"model"`
 	SummarizerModel            string      `json:"summarizer_model"`
 	CacheHits                  CacheHits   `json:"cache_hits"`
@@ -121,13 +122,15 @@ type Progress func(done, total float64, message string)
 
 // Request bundles inputs and dependencies for one digest execution.
 type Request struct {
-	Path            string
-	ContentHash     string
-	TranscriptKey   string
-	Model           string
-	Language        string
-	TranscriptMode  string
-	SummarizerModel string
+	Path                 string
+	KnownDurationSeconds float64
+	EnsureAudio          func(ctx context.Context) (string, error)
+	ContentHash          string
+	TranscriptKey        string
+	Model                string
+	Language             string
+	TranscriptMode       string
+	SummarizerModel      string
 
 	Transcripts TranscriptCache
 	Words       captions.WordCache
@@ -197,14 +200,31 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	var transcriptText string
-	var origDur float64
+	origDur := req.KnownDurationSeconds
 	var words []captions.Word
+	audioSrcPath := strings.TrimSpace(req.Path)
+	ensureAudioPath := func(ctx context.Context) (string, error) {
+		if audioSrcPath != "" {
+			return audioSrcPath, nil
+		}
+		if req.EnsureAudio == nil {
+			return "", fmt.Errorf("digest: missing audio source")
+		}
+		p, aerr := req.EnsureAudio(ctx)
+		if aerr != nil {
+			return "", aerr
+		}
+		audioSrcPath = p
+		return audioSrcPath, nil
+	}
 
 	// Reuse cached transcript metadata if present.
 	if req.Transcripts != nil && req.TranscriptKey != "" {
 		if text, dur, ok, gerr := req.Transcripts.GetTranscript(ctx, req.TranscriptKey); gerr == nil && ok {
 			transcriptText = text
-			origDur = dur
+			if dur > 0 {
+				origDur = dur
+			}
 			hits.Transcript = true
 		}
 	}
@@ -223,7 +243,11 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 
 		if needWords || (needTranscript && len(words) == 0) {
 			report(1, "running ASR for transcript and word timestamps")
-			verbose, err := req.ASR.TranscribeVerbose(ctx, req.Path, req.Model, req.Language, req.TranscriptMode)
+			srcPath, aerr := ensureAudioPath(ctx)
+			if aerr != nil {
+				return nil, aerr
+			}
+			verbose, err := req.ASR.TranscribeVerbose(ctx, srcPath, req.Model, req.Language, req.TranscriptMode)
 			if err != nil {
 				return nil, err
 			}
@@ -249,8 +273,13 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		} else if needTranscript && len(words) > 0 {
 			transcriptText = JoinWords(words)
 			if origDur <= 0 {
-				if p, perr := ops.Probe(ctx, req.Path); perr == nil && p != nil {
-					origDur = p.DurationS
+				origDur = words[len(words)-1].End
+			}
+			if origDur <= 0 {
+				if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+					if p, perr := ops.Probe(ctx, srcPath); perr == nil && p != nil {
+						origDur = p.DurationS
+					}
 				}
 			}
 			if req.Transcripts != nil && req.TranscriptKey != "" && transcriptText != "" {
@@ -259,11 +288,14 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 
+	if origDur <= 0 && len(words) > 0 {
+		origDur = words[len(words)-1].End
+	}
 	if origDur <= 0 {
-		if p, perr := ops.Probe(ctx, req.Path); perr == nil && p != nil && p.DurationS > 0 {
-			origDur = p.DurationS
-		} else if len(words) > 0 {
-			origDur = words[len(words)-1].End
+		if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+			if p, perr := ops.Probe(ctx, srcPath); perr == nil && p != nil && p.DurationS > 0 {
+				origDur = p.DurationS
+			}
 		}
 	}
 
@@ -299,7 +331,10 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 			return nil, err
 		}
 		// Silence detection is best-effort; fallback to word-time edges when unavailable.
-		silence, _ := ops.DetectSilence(ctx, req.Path)
+		var silence []media.Span
+		if srcPath, aerr := ensureAudioPath(ctx); aerr == nil {
+			silence, _ = ops.DetectSilence(ctx, srcPath)
+		}
 		keeps := ResolveKeepRanges(selections, sents, silence, origDur)
 		if len(keeps) == 0 {
 			return nil, fmt.Errorf("digest: no valid keep ranges selected")
@@ -314,8 +349,12 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		hits.Audio = true
 	} else {
 		report(4, "cutting abbreviated MP3")
+		srcPath, aerr := ensureAudioPath(ctx)
+		if aerr != nil {
+			return nil, aerr
+		}
 		dest := req.Audio.Path(digestKey)
-		if err := ops.CutAndJoinMP3(ctx, req.Path, ToMediaSpans(rec.KeepRanges), dest); err != nil {
+		if err := ops.CutAndJoinMP3(ctx, srcPath, ToMediaSpans(rec.KeepRanges), dest); err != nil {
 			return nil, err
 		}
 		audioPath = dest
@@ -355,6 +394,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		AbbreviatedDurationSeconds: round2(abbrevDur),
 		RemovedDurationSeconds:     round2(removedDur),
 		KeepRanges:                 rec.KeepRanges,
+		ContentHash:                req.ContentHash,
 		Model:                      req.Model,
 		SummarizerModel:            sumModel,
 		CacheHits:                  hits,

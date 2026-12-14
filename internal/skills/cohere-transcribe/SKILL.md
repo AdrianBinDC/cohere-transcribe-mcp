@@ -31,8 +31,10 @@ MP3 path. Only call `transcribe` when the user explicitly wants raw transcript t
 
 - `source` may be a local path (honors optional `MCP_AUDIO_ROOT` jail) or an HTTP(S) URL.
 - URLs follow redirects; use the episode's direct audio URL when you have one.
-- For `clip`, prefer `content_hash` from a prior `lookup` / `digest` / `transcribe` result
-  when the file is already cached instead of re-passing a long URL.
+- `transcribe`, `captions`, `digest`, and `clip` all return `content_hash` and accept
+  `content_hash` (mutually exclusive with `source`) to reuse cached results without
+  re-downloading. Prefer `content_hash` from a prior `lookup` / `digest` / `transcribe` /
+  `captions` / `clip` result when the file is already cached instead of re-passing a long URL.
 - Optional `podcast` / `episode` labels (for example *Example Podcast*, *Episode 42*) are
   for cache lookup and clip folder naming — never invent political or partisan show titles.
 

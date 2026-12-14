@@ -233,6 +233,9 @@ func TestQueryClipWritesNestedReadablePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if out.ContentHash != "abc" {
+		t.Fatalf("content_hash=%q", out.ContentHash)
+	}
 	rel, err := filepath.Rel(audioDir, out.AudioPath)
 	if err != nil {
 		t.Fatal(err)
