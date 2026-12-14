@@ -22,7 +22,12 @@ import (
 const (
 	verifyMargin      = 4
 	silenceWindowPadS = 3.0
+	queryStages       = 5.0
+	rangeStages       = 2.0
 )
+
+// Progress reports coarse clip stages to the caller (optional).
+type Progress func(done, total float64, message string)
 
 // Record is the 30-day cacheable JSON for one clip. Raw audio is never stored.
 type Record struct {
@@ -129,6 +134,7 @@ type Request struct {
 	Selector    Selector
 	Media       MediaOps
 	Log         *slog.Logger
+	Progress    Progress
 }
 
 // CacheKey hashes the audio identity, settings, selection, and clip options.
@@ -185,23 +191,34 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	if req.Audio == nil {
 		return nil, fmt.Errorf("clip: missing audio store")
 	}
+	if hasQuery && req.Selector == nil {
+		return nil, fmt.Errorf("clip: missing selector")
+	}
 	ops := req.Media
 	if ops == nil {
 		ops = defaultMediaOps{}
 	}
 	_, _ = req.Audio.CleanupExpired()
 
+	report := func(done, total float64, message string) {
+		if req.Progress != nil {
+			req.Progress(done, total, message)
+		}
+	}
+	totalStages := rangeStages
+	if hasQuery {
+		totalStages = queryStages
+	}
+
 	pathName := "timestamp"
 	if hasQuery {
 		pathName = "query"
 	}
 	req.decision("select_path", "path", pathName, "snap_to_silence", req.SnapToSilence, "pad_before_s", req.PadBeforeS, "pad_after_s", req.PadAfterS)
+	report(0, totalStages, "resolving clip inputs")
 
 	sumModel := ""
 	if hasQuery {
-		if req.Selector == nil {
-			return nil, fmt.Errorf("clip: missing selector")
-		}
 		resolved, err := req.Selector.ResolveModel(ctx, req.SummarizerModel)
 		if err != nil {
 			return nil, err
@@ -285,7 +302,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	if !hits.Clip {
 		var err error
 		if hasQuery {
-			rec, err = resolveQuery(ctx, req, ops, ensureAudioPath, query, words, &origDur, sumModel)
+			rec, err = resolveQuery(ctx, req, ops, ensureAudioPath, query, words, &origDur, sumModel, report)
 		} else {
 			rec, err = resolveRange(ctx, req, ops, ensureAudioPath, words, origDur)
 		}
@@ -312,12 +329,14 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		if aerr != nil {
 			return nil, aerr
 		}
+		report(totalStages-1, totalStages, "cutting clip MP3")
 		if err := ops.CutMP3(ctx, srcPath, media.Span{Start: rec.StartSeconds, End: rec.EndSeconds}, dest); err != nil {
 			return nil, err
 		}
 		audioPath = dest
 		expiresAt = req.Audio.ExpiresAt(dest)
 		req.decision("audio", "audio_cache", "wrote", "audio_path", audioPath)
+		report(totalStages, totalStages, "clip ready")
 	}
 
 	dur := rec.EndSeconds - rec.StartSeconds
@@ -370,12 +389,13 @@ func resolveRange(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: "explicit timestamps", Verified: false}, nil
 }
 
-func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio func(context.Context) (string, error), query string, words []captions.Word, origDur *float64, sumModel string) (Record, error) {
+func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio func(context.Context) (string, error), query string, words []captions.Word, origDur *float64, sumModel string, report func(done, total float64, message string)) (Record, error) {
 	if len(words) == 0 {
 		if req.ASR == nil {
 			return Record{}, fmt.Errorf("clip: missing ASR source")
 		}
 		req.decision("words", "words_cache", "miss", "action", "transcribe_verbose")
+		report(1, queryStages, "running ASR for word timestamps")
 		srcPath, err := ensureAudio(ctx)
 		if err != nil {
 			return Record{}, err
@@ -417,6 +437,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 		req.decision("anchor", "matched", false)
 	}
 
+	report(2, queryStages, "selecting clip range")
 	choice, err := req.Selector.ChooseClipRange(ctx, sumModel, query, sents, req.MaxDurationS, anchorFirst, anchorLast, hasAnchor)
 	if err != nil {
 		return Record{}, err
@@ -433,6 +454,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 	window := sents[winFirst : winLast+1]
 	req.decision("verify_window", "first", winFirst, "last", winLast, "margin", verifyMargin)
 
+	report(3, queryStages, "verifying clip range")
 	verdict, err := req.Selector.VerifyClipRange(ctx, sumModel, query, window, first, last)
 	if err != nil {
 		return Record{}, err

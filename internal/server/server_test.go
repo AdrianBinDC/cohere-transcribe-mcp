@@ -8,6 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -684,4 +687,185 @@ func TestMCPToolSourceContentHashValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPSSEProgressCaptionsAndClip(t *testing.T) {
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":     "Hello there.",
+			"duration": 2.0,
+			"language": "en",
+			"words": []map[string]any{
+				{"word": "Hello", "start": 0.32, "end": 0.6},
+				{"word": "there.", "start": 0.62, "end": 1.2},
+			},
+		})
+	}))
+	defer asrSrv.Close()
+
+	sumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		content := `{"first":0,"last":0,"reason":"Matches query."}`
+		if len(body.Messages) > 1 && strings.Contains(body.Messages[1].Content, "candidate clip") {
+			content = `{"match":true,"first":0,"last":0,"reason":"Verified."}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+	}))
+	defer sumSrv.Close()
+
+	wavPath := filepath.Join(t.TempDir(), "sample.wav")
+	if err := os.WriteFile(wavPath, []byte("RIFF...."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	newSSEServer := func() http.Handler {
+		cfg := testServerConfig(t)
+		cfg.JSONResponse = false
+		cfg.BaseURL = asrSrv.URL
+		cfg.SummarizerBaseURL = sumSrv.URL
+		cfg.SummarizerModel = "local-llm"
+		return New(cfg, slog.Default()).Handler()
+	}
+
+	type sseProgress struct {
+		ProgressToken any     `json:"progressToken"`
+		Progress      float64 `json:"progress"`
+		Total         float64 `json:"total"`
+		Message       string  `json:"message"`
+	}
+	parseSSE := func(t *testing.T, body string) ([]sseProgress, bool) {
+		t.Helper()
+		var progress []sseProgress
+		var gotResult bool
+		for _, line := range strings.Split(body, "\n") {
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" {
+				continue
+			}
+			var msg struct {
+				ID     any             `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+				Result *struct {
+					IsError bool `json:"isError"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+				t.Fatalf("unmarshal SSE data %q: %v", payload, err)
+			}
+			if msg.Method == "notifications/progress" {
+				var p sseProgress
+				if err := json.Unmarshal(msg.Params, &p); err != nil {
+					t.Fatalf("unmarshal progress params %s: %v", msg.Params, err)
+				}
+				progress = append(progress, p)
+			}
+			if msg.Result != nil {
+				if msg.Result.IsError {
+					t.Fatalf("tool returned error in SSE: %s", payload)
+				}
+				gotResult = true
+			}
+		}
+		return progress, gotResult
+	}
+
+	callTool := func(t *testing.T, h http.Handler, tool string, args map[string]any, token string) ([]sseProgress, bool) {
+		t.Helper()
+		params := mcpMetaParams(map[string]any{
+			"name":      tool,
+			"arguments": args,
+		})
+		if token != "" {
+			params["_meta"].(map[string]any)["progressToken"] = token
+		}
+		rr := postMCP(t, h, mcpRPC(t, 1, "tools/call", params), "tools/call", tool)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("Content-Type=%q want text/event-stream", ct)
+		}
+		return parseSSE(t, rr.Body.String())
+	}
+
+	t.Run("captions with progressToken", func(t *testing.T) {
+		events, ok := callTool(t, newSSEServer(), "captions", map[string]any{"source": wavPath}, "tok-cap")
+		if !ok {
+			t.Fatal("missing tool result in SSE stream")
+		}
+		if len(events) == 0 {
+			t.Fatal("expected notifications/progress events, got 0")
+		}
+		for _, ev := range events {
+			if ev.ProgressToken != "tok-cap" {
+				t.Fatalf("progressToken=%v want tok-cap", ev.ProgressToken)
+			}
+		}
+	})
+
+	t.Run("captions without progressToken", func(t *testing.T) {
+		events, ok := callTool(t, newSSEServer(), "captions", map[string]any{"source": wavPath}, "")
+		if !ok {
+			t.Fatal("missing tool result in SSE stream")
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected 0 notifications/progress events, got %#v", events)
+		}
+	})
+
+	t.Run("clip", func(t *testing.T) {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("ffmpeg not installed")
+		}
+		clipSrc := filepath.Join(t.TempDir(), "clip-src.wav")
+		cmd := exec.Command("ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", clipSrc)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg: %v (%s)", err, out)
+		}
+
+		t.Run("with progressToken", func(t *testing.T) {
+			events, ok := callTool(t, newSSEServer(), "clip", map[string]any{
+				"source":          clipSrc,
+				"query":           "Hello there",
+				"snap_to_silence": false,
+			}, "tok-clip")
+			if !ok {
+				t.Fatal("missing tool result in SSE stream")
+			}
+			if len(events) == 0 {
+				t.Fatal("expected notifications/progress events, got 0")
+			}
+			for _, ev := range events {
+				if ev.ProgressToken != "tok-clip" {
+					t.Fatalf("progressToken=%v want tok-clip", ev.ProgressToken)
+				}
+			}
+		})
+
+		t.Run("without progressToken", func(t *testing.T) {
+			events, ok := callTool(t, newSSEServer(), "clip", map[string]any{
+				"source":          clipSrc,
+				"query":           "Hello there",
+				"snap_to_silence": false,
+			}, "")
+			if !ok {
+				t.Fatal("missing tool result in SSE stream")
+			}
+			if len(events) != 0 {
+				t.Fatalf("expected 0 notifications/progress events, got %#v", events)
+			}
+		})
+	})
 }

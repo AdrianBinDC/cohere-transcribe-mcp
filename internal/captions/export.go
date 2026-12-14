@@ -16,6 +16,9 @@ type WordSource interface {
 	Words(ctx context.Context, path, model, language, transcriptMode string) ([]Word, error)
 }
 
+// Progress reports coarse caption export stages to the caller (optional).
+type Progress func(done, total float64, message string)
+
 // ExportRequest builds captions for one resolved audio file.
 type ExportRequest struct {
 	Path           string
@@ -26,6 +29,7 @@ type ExportRequest struct {
 	TranscriptMode string
 	Cache          WordCache
 	From           WordSource
+	Progress       Progress
 }
 
 // ExportResult is the caption payload returned to callers.
@@ -64,6 +68,9 @@ func Export(ctx context.Context, req ExportRequest) (*ExportResult, error) {
 			if err := req.Cache.PutWords(ctx, req.Key, words); err != nil {
 				return nil, err
 			}
+		}
+		if req.Progress != nil {
+			req.Progress(1, 1, "formatting captions")
 		}
 	}
 	cues := Group(words)
