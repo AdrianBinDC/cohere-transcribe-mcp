@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
@@ -417,14 +419,22 @@ func BuildSentences(words []captions.Word) []summarizer.Sentence {
 		})
 		buf = nil
 	}
+	clean := make([]captions.Word, 0, len(words))
 	for _, w := range words {
 		tok := strings.TrimSpace(w.Word)
 		if tok == "" {
 			continue
 		}
 		w.Word = tok
+		clean = append(clean, w)
+	}
+	for i, w := range clean {
+		nextTok := ""
+		if i+1 < len(clean) {
+			nextTok = clean[i+1].Word
+		}
 		buf = append(buf, w)
-		if isSentenceEnd(tok) {
+		if isSentenceEnd(w.Word, nextTok) {
 			flush()
 		}
 	}
@@ -560,9 +570,95 @@ func nearestSentence(sents []summarizer.Sentence, t float64, useStart bool) int 
 	return best
 }
 
-func isSentenceEnd(token string) bool {
-	trimmed := strings.TrimRight(token, `"'”’)]`)
-	return strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?")
+var prefixAbbreviations = map[string]struct{}{
+	"mr.": {}, "mrs.": {}, "ms.": {}, "dr.": {}, "prof.": {}, "rev.": {}, "fr.": {}, "st.": {},
+	"gen.": {}, "col.": {}, "lt.": {}, "sgt.": {}, "capt.": {}, "maj.": {}, "gov.": {}, "sen.": {},
+	"rep.": {}, "pres.": {}, "hon.": {}, "e.g.": {}, "i.e.": {}, "vs.": {}, "v.": {}, "cf.": {},
+	"fig.": {}, "no.": {}, "vol.": {}, "ch.": {}, "p.": {}, "pp.": {}, "approx.": {}, "est.": {},
+	"dept.": {}, "jan.": {}, "feb.": {}, "mar.": {}, "apr.": {}, "jun.": {}, "jul.": {}, "aug.": {},
+	"sep.": {}, "sept.": {}, "oct.": {}, "nov.": {}, "dec.": {},
+}
+
+var suffixAbbreviations = map[string]struct{}{
+	"inc.": {}, "corp.": {}, "ltd.": {}, "co.": {}, "llc.": {}, "jr.": {}, "sr.": {}, "etc.": {}, "al.": {},
+}
+
+func isSentenceEnd(token, nextToken string) bool {
+	trimmed := strings.TrimRight(token, `"'”’)]}`)
+	if strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?") {
+		return true
+	}
+	if !strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	core := strings.TrimLeft(trimmed, `"'“‘([{`)
+	lower := strings.ToLower(core)
+	if nextToken == "" {
+		return true
+	}
+	nextCore := strings.TrimLeft(nextToken, `"'“‘([{`)
+
+	if strings.HasSuffix(core, "...") {
+		return !startsWithLower(nextCore)
+	}
+	if _, ok := prefixAbbreviations[lower]; ok {
+		return false
+	}
+	if _, ok := suffixAbbreviations[lower]; ok {
+		return !startsWithLowerOrDigit(nextCore)
+	}
+	if len(core) == 2 && core[0] >= 'A' && core[0] <= 'Z' && core[1] == '.' {
+		return false
+	}
+	if isDottedAcronym(core) {
+		return !startsWithLowerOrDigit(nextCore)
+	}
+	if len(core) >= 2 && core[len(core)-1] == '.' && core[len(core)-2] >= '0' && core[len(core)-2] <= '9' {
+		return !startsWithDigit(nextCore)
+	}
+	return true
+}
+
+func isDottedAcronym(core string) bool {
+	if strings.Count(core, ".") < 2 {
+		return false
+	}
+	parts := strings.Split(strings.TrimSuffix(core, "."), ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 || len(p) > 3 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func startsWithLower(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return r != utf8.RuneError && unicode.IsLower(r)
+}
+
+func startsWithDigit(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return r != utf8.RuneError && unicode.IsDigit(r)
+}
+
+func startsWithLowerOrDigit(s string) bool {
+	return startsWithLower(s) || startsWithDigit(s)
 }
 
 func clampInt(v, lo, hi int) int {
