@@ -1204,7 +1204,7 @@ func TestCaptionsEmitsProgressOnMiss(t *testing.T) {
 }
 
 func TestClipEmitsProgressOnColdQuery(t *testing.T) {
-	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"text":     "Welcome back. Battery costs fell again.",
 			"duration": 8.0,
