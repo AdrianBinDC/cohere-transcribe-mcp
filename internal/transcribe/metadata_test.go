@@ -128,7 +128,7 @@ func (s *stubClipMedia) Probe(_ context.Context, _ string) (*media.Probe, error)
 	return &media.Probe{DurationS: 60}, nil
 }
 
-func (s *stubClipMedia) DetectSilence(_ context.Context, _ string) ([]media.Span, error) {
+func (s *stubClipMedia) DetectSilenceRange(_ context.Context, _ string, _, _ float64) ([]media.Span, error) {
 	return nil, nil
 }
 

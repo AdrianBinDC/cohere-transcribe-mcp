@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -133,6 +134,134 @@ func TestCutAndJoinMP3(t *testing.T) {
 		// Two 1.0s clips -> ~2.0s MP3 (allow minor MP3 frame padding).
 		if math.Abs(p.DurationS-2.0) > 0.3 {
 			t.Fatalf("duration=%.3f want ~2.0", p.DurationS)
+		}
+	}
+}
+
+func TestFastSeekArgOrdering(t *testing.T) {
+	assertFastSeek := func(t *testing.T, args []string, wantStart, wantDur, wantIn string) {
+		t.Helper()
+		ssIdx := slices.Index(args, "-ss")
+		iIdx := slices.Index(args, "-i")
+		tIdx := slices.Index(args, "-t")
+		if ssIdx < 0 || iIdx < 0 || tIdx < 0 {
+			t.Fatalf("missing required flags in %v", args)
+		}
+		if ssIdx >= iIdx {
+			t.Fatalf("-ss (%d) must precede -i (%d) in %v", ssIdx, iIdx, args)
+		}
+		if tIdx <= iIdx {
+			t.Fatalf("-t (%d) must follow -i (%d) in %v", tIdx, iIdx, args)
+		}
+		if args[ssIdx+1] != wantStart {
+			t.Fatalf("-ss value=%q want %q", args[ssIdx+1], wantStart)
+		}
+		if args[iIdx+1] != wantIn {
+			t.Fatalf("-i value=%q want %q", args[iIdx+1], wantIn)
+		}
+		if args[tIdx+1] != wantDur {
+			t.Fatalf("-t value=%q want %q", args[tIdx+1], wantDur)
+		}
+	}
+
+	mp3 := cutMP3Args("in.wav", Span{Start: 12.345, End: 20.845}, "out.mp3")
+	assertFastSeek(t, mp3, "12.345", "8.500", "in.wav")
+	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", "out.mp3"} {
+		if !slices.Contains(mp3, flag) {
+			t.Fatalf("cutMP3Args missing %q: %v", flag, mp3)
+		}
+	}
+
+	seg := cutSegmentArgs("in.wav", Span{Start: 5.0, End: 7.25}, "seg.wav")
+	assertFastSeek(t, seg, "5.000", "2.250", "in.wav")
+	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "44100", "seg.wav"} {
+		if !slices.Contains(seg, flag) {
+			t.Fatalf("cutSegmentArgs missing %q: %v", flag, seg)
+		}
+	}
+
+	sil := detectSilenceRangeArgs("in.wav", 97.0, 21.0)
+	assertFastSeek(t, sil, "97.000", "21.000", "in.wav")
+	if !slices.Contains(sil, "silencedetect=noise=-35dB:d=0.25") {
+		t.Fatalf("detectSilenceRangeArgs missing silencedetect filter: %v", sil)
+	}
+}
+
+func TestDetectSilenceRange(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "gapped.wav")
+	// 10s WAV: tone [0,2], silence [2,3], tone [3,6], silence [6,7], tone [7,10].
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+		"-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=44100:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3",
+		"-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=44100:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3",
+		"-filter_complex", "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[out]",
+		"-map", "[out]",
+		src,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v (%s)", err, string(out))
+	}
+
+	if got, err := DetectSilenceRange(context.Background(), src, 5.0, 5.0); err != nil || got != nil {
+		t.Fatalf("empty range got=%#v err=%v", got, err)
+	}
+
+	// Window [4.5, 9.0] should see [6.0, 7.0] shifted onto original timeline, and exclude [2.0, 3.0].
+	got, err := DetectSilenceRange(context.Background(), src, 4.5, 9.0)
+	if err != nil {
+		t.Fatalf("DetectSilenceRange: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len=%d got=%#v want 1 silence window near [6.0, 7.0]", len(got), got)
+	}
+	if math.Abs(got[0].Start-6.0) > 0.15 || math.Abs(got[0].End-7.0) > 0.15 {
+		t.Fatalf("got=%#v want ~[6.0, 7.0]", got[0])
+	}
+}
+
+func TestCutLateSpans(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "long.wav")
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=10", src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v (%s)", err, string(out))
+	}
+
+	clipDest := filepath.Join(dir, "late-clip.mp3")
+	if err := CutMP3(context.Background(), src, Span{Start: 6.5, End: 8.5}, clipDest); err != nil {
+		t.Fatalf("CutMP3 late span: %v", err)
+	}
+	joinDest := filepath.Join(dir, "late-join.mp3")
+	if err := CutAndJoinMP3(context.Background(), src, []Span{
+		{Start: 4.0, End: 5.5},
+		{Start: 7.5, End: 9.0},
+	}, joinDest); err != nil {
+		t.Fatalf("CutAndJoinMP3 late spans: %v", err)
+	}
+
+	if _, err := exec.LookPath("ffprobe"); err == nil {
+		cp, err := ProbeFile(context.Background(), clipDest)
+		if err != nil {
+			t.Fatalf("ProbeFile clip: %v", err)
+		}
+		if math.Abs(cp.DurationS-2.0) > 0.3 {
+			t.Fatalf("clip duration=%.3f want ~2.0", cp.DurationS)
+		}
+		jp, err := ProbeFile(context.Background(), joinDest)
+		if err != nil {
+			t.Fatalf("ProbeFile join: %v", err)
+		}
+		if math.Abs(jp.DurationS-3.0) > 0.35 {
+			t.Fatalf("join duration=%.3f want ~3.0", jp.DurationS)
 		}
 	}
 }

@@ -92,6 +92,9 @@ type fakeMedia struct {
 	cutDuration  float64
 	silence      []media.Span
 	silenceErr   error
+	silenceCalls int
+	silenceStart float64
+	silenceEnd   float64
 	cutCalls     int
 	lastSpan     media.Span
 	now          func() time.Time
@@ -104,7 +107,10 @@ func (f *fakeMedia) Probe(_ context.Context, path string) (*media.Probe, error) 
 	return &media.Probe{DurationS: f.origDuration}, nil
 }
 
-func (f *fakeMedia) DetectSilence(_ context.Context, _ string) ([]media.Span, error) {
+func (f *fakeMedia) DetectSilenceRange(_ context.Context, _ string, start, end float64) ([]media.Span, error) {
+	f.silenceCalls++
+	f.silenceStart = start
+	f.silenceEnd = end
 	if f.silenceErr != nil {
 		return nil, f.silenceErr
 	}
@@ -418,5 +424,60 @@ func TestSilenceSnapFallbackKeepsWordEdges(t *testing.T) {
 	}
 	if mediaOps.lastSpan.Start != 2.0 || mediaOps.lastSpan.End != 4.4 {
 		t.Fatalf("span=%#v out=%#v", mediaOps.lastSpan, out)
+	}
+}
+
+func TestSilenceSnapUsesBoundedWindow(t *testing.T) {
+	cases := []struct {
+		name      string
+		origDur   float64
+		start     float64
+		end       float64
+		wantStart float64
+		wantEnd   float64
+	}{
+		{
+			name:      "mid-file bounded window",
+			origDur:   3600.0,
+			start:     100.0,
+			end:       115.0,
+			wantStart: 97.0,
+			wantEnd:   118.0,
+		},
+		{
+			name:      "clamped to file boundaries",
+			origDur:   10.0,
+			start:     1.0,
+			end:       8.5,
+			wantStart: 0.0,
+			wantEnd:   10.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mediaOps := &fakeMedia{origDuration: tc.origDur, cutDuration: tc.end - tc.start}
+			start := tc.start
+			end := tc.end
+			_, err := Run(context.Background(), Request{
+				Path:          "episode.wav",
+				ContentHash:   "abc",
+				StartSeconds:  &start,
+				EndSeconds:    &end,
+				SnapToSilence: true,
+				Clips:         &memClips{},
+				Audio:         digest.NewAudioStore(filepath.Join(t.TempDir(), "clips"), 30*time.Minute),
+				Media:         mediaOps,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mediaOps.silenceCalls != 1 {
+				t.Fatalf("silenceCalls=%d want 1", mediaOps.silenceCalls)
+			}
+			if mediaOps.silenceStart != tc.wantStart || mediaOps.silenceEnd != tc.wantEnd {
+				t.Fatalf("window=[%.3f, %.3f] want [%.3f, %.3f]", mediaOps.silenceStart, mediaOps.silenceEnd, tc.wantStart, tc.wantEnd)
+			}
+		})
 	}
 }
