@@ -208,35 +208,74 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 	if cleanup != "" {
 		defer func() { _ = os.RemoveAll(cleanup) }()
 	}
+	return s.verboseFiles(ctx, files, model, language, transcriptMode, probe, nil)
+}
 
+func (s *Service) verboseFiles(ctx context.Context, files []string, model, language, transcriptMode string, probe *media.Probe, onProgress Progress) (*digest.TranscriptData, error) {
 	chunks := make([][]captions.Word, len(files))
 	durations := make([]float64, len(files))
-	texts := make([]string, 0, len(files))
+	texts := make([]string, len(files))
+	langs := make([]string, len(files))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(s.cfg.MaxInFlight)
+	var completed atomic.Int32
+	total := float64(len(files))
+
+	for i, f := range files {
+		i, f := i, f
+		g.Go(func() error {
+			res, err := func() (*cohere.VerboseResult, error) {
+				select {
+				case s.sem <- struct{}{}:
+					defer func() { <-s.sem }()
+				case <-gctx.Done():
+					return nil, gctx.Err()
+				}
+				s.inflight.Add(1)
+				defer s.inflight.Add(-1)
+
+				return s.client.TranscribeVerbose(gctx, cohere.TranscribeRequest{
+					FilePath:       f,
+					Model:          model,
+					Language:       language,
+					TranscriptMode: transcriptMode,
+				})
+			}()
+			if err != nil {
+				return err
+			}
+
+			chunks[i] = res.Words
+			texts[i] = strings.TrimSpace(res.Text)
+			langs[i] = res.Language
+
+			dur := res.Duration
+			if part, err := media.ProbeFile(gctx, f); err == nil && part.DurationS > 0 {
+				dur = part.DurationS
+			}
+			durations[i] = dur
+
+			n := completed.Add(1)
+			reportProgress(onProgress, float64(n), total, fmt.Sprintf("transcribed chunk %d/%d", n, len(files)))
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	nonEmptyTexts := make([]string, 0, len(files))
 	var totalDur float64
 	var lang string
-	for i, f := range files {
-		res, err := s.client.TranscribeVerbose(ctx, cohere.TranscribeRequest{
-			FilePath:       f,
-			Model:          model,
-			Language:       language,
-			TranscriptMode: transcriptMode,
-		})
-		if err != nil {
-			return nil, err
+	for i := range files {
+		if texts[i] != "" {
+			nonEmptyTexts = append(nonEmptyTexts, texts[i])
 		}
-		chunks[i] = res.Words
-		if t := strings.TrimSpace(res.Text); t != "" {
-			texts = append(texts, t)
+		totalDur += durations[i]
+		if langs[i] != "" {
+			lang = langs[i]
 		}
-		if res.Language != "" {
-			lang = res.Language
-		}
-		dur := res.Duration
-		if part, err := media.ProbeFile(ctx, f); err == nil && part.DurationS > 0 {
-			dur = part.DurationS
-		}
-		durations[i] = dur
-		totalDur += dur
 	}
 	if totalDur == 0 && probe != nil {
 		totalDur = probe.DurationS
@@ -248,7 +287,7 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 		words = captions.JoinChunks(chunks, durations)
 	}
 	return &digest.TranscriptData{
-		Text:            strings.TrimSpace(strings.Join(texts, " ")),
+		Text:            strings.TrimSpace(strings.Join(nonEmptyTexts, " ")),
 		DurationSeconds: totalDur,
 		Language:        lang,
 		Words:           words,
