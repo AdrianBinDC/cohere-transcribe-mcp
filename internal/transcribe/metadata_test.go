@@ -156,6 +156,7 @@ func TestClipByContentHashReRetrievesURLAndDetectsDAI(t *testing.T) {
 		HTTPTimeout:           time.Minute,
 		DigestAudioDir:        t.TempDir(),
 		DigestAudioTTLMinutes: 30,
+		AllowPrivateURLs:      true,
 	}, slog.Default(), store)
 	svc.clipMediaOps = clipMedia
 
@@ -242,6 +243,7 @@ func TestClipByContentHashReportsMissingLocalFile(t *testing.T) {
 		HTTPTimeout:           time.Minute,
 		DigestAudioDir:        t.TempDir(),
 		DigestAudioTTLMinutes: 30,
+		AllowPrivateURLs:      true,
 	}, slog.Default(), store)
 	svc.clipMediaOps = &stubClipMedia{}
 

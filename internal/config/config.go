@@ -32,7 +32,8 @@ type Config struct {
 	DigestAudioTTLMinutes int
 	// JSONResponse forces application/json tool responses instead of SSE.
 	// Default false so long tools can emit progress and cancel on disconnect.
-	JSONResponse bool
+	JSONResponse     bool
+	AllowPrivateURLs bool
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -56,6 +57,7 @@ func Load() (Config, error) {
 		DigestAudioDir:        strings.TrimSpace(getenv("MCP_DIGEST_AUDIO_DIR", "")),
 		DigestAudioTTLMinutes: getenvInt("MCP_DIGEST_AUDIO_TTL_MINUTES", 30),
 		JSONResponse:          getenvBool("MCP_JSON_RESPONSE", false),
+		AllowPrivateURLs:      getenvBool("MCP_ALLOW_PRIVATE_URLS", false),
 	}
 	origins, err := parseAllowedOrigins(os.Getenv("MCP_ALLOWED_ORIGINS"))
 	if err != nil {

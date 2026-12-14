@@ -265,8 +265,9 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		model = s.cfg.Model
 	}
 	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:     s.cfg.AudioRoot,
-		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+		AudioRoot:        s.cfg.AudioRoot,
+		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
+		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
 	})
 	if err != nil {
 		s.log.Error("digest", "request_id", requestID, "stage", "resolve", "err", err)
@@ -432,8 +433,9 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 		model = s.cfg.Model
 	}
 	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:     s.cfg.AudioRoot,
-		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+		AudioRoot:        s.cfg.AudioRoot,
+		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
+		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
 	})
 	if err != nil {
 		return nil, err
@@ -478,8 +480,9 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 
 	dlStart := time.Now()
 	resolved, err := source.Resolve(ctx, req.Source, source.Options{
-		AudioRoot:     s.cfg.AudioRoot,
-		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+		AudioRoot:        s.cfg.AudioRoot,
+		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
+		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
 	})
 	if err != nil {
 		s.log.Error("transcribe", "request_id", requestID, "stage", "resolve", "err", err)

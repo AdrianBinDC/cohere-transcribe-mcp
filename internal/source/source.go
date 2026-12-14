@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,7 +23,19 @@ var (
 	ErrSourceNotFound    = errors.New("local audio file not found")
 	ErrPathDenied        = errors.New("local audio path outside MCP_AUDIO_ROOT")
 	ErrSourceUnavailable = errors.New("source URL could not be retrieved")
+	ErrURLBlocked        = errors.New("source URL target address is blocked")
 )
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+var dialContext = (&net.Dialer{
+	Timeout:   30 * time.Second,
+	KeepAlive: 30 * time.Second,
+}).DialContext
 
 // Resolved is a local file ready for upload (may be a temp file).
 type Resolved struct {
@@ -34,9 +48,10 @@ type Resolved struct {
 
 // Options control download and path confinement.
 type Options struct {
-	AudioRoot     string
-	MaxFileSizeMB int64
-	HTTPClient    *http.Client
+	AudioRoot        string
+	MaxFileSizeMB    int64
+	HTTPClient       *http.Client
+	AllowPrivateURLs bool
 }
 
 // Resolve turns source into a local file. Caller must run Cleanup when done.
@@ -175,17 +190,87 @@ func deepestExistingReal(p string) (string, bool) {
 	}
 }
 
-func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error) {
-	client := opt.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Minute}
+func isBlockedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return true
 	}
-	// Manual redirect following so we can cap hops and keep the final host.
-	client = &http.Client{
-		Timeout: client.Timeout,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func safeTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Disable ambient proxy env vars so HTTP_PROXY/HTTPS_PROXY cannot bypass IP checks.
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if isBlockedAddr(addr) {
+				return nil, fmt.Errorf("%w: %s", ErrURLBlocked, addr)
+			}
+			return dialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+		}
+		ips, err := lookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("lookup %s: no addresses", host)
+		}
+		valid := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			addr, ok := netip.AddrFromSlice(ip.IP)
+			if !ok || isBlockedAddr(addr) {
+				return nil, fmt.Errorf("%w: %s resolved to %s", ErrURLBlocked, host, addr)
+			}
+			valid = append(valid, addr.Unmap())
+		}
+		var lastErr error
+		for _, addr := range valid {
+			conn, err := dialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
+func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error) {
+	timeout := 10 * time.Minute
+	if opt.HTTPClient != nil && opt.HTTPClient.Timeout > 0 {
+		timeout = opt.HTTPClient.Timeout
+	}
+	var transport http.RoundTripper
+	switch {
+	case opt.HTTPClient != nil && opt.HTTPClient.Transport != nil:
+		transport = opt.HTTPClient.Transport
+	case !opt.AllowPrivateURLs:
+		tr := safeTransport()
+		defer tr.CloseIdleConnections()
+		transport = tr
+	}
+	// Manual redirect following so we can cap hops, enforce http/https, and keep the final host.
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("download: redirect limit exceeded after %d hops", maxRedirects)
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("%w: unsupported redirect scheme %q", ErrURLBlocked, req.URL.Scheme)
 			}
 			return nil
 		},
@@ -200,6 +285,9 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 	resp, err := client.Do(req)
 	if err != nil {
 		host := hostOf(raw)
+		if errors.Is(err, ErrURLBlocked) {
+			return nil, fmt.Errorf("%w (host=%s)", err, host)
+		}
 		return nil, fmt.Errorf("%w (host=%s): %w", ErrSourceUnavailable, host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()

@@ -240,8 +240,9 @@ func (s *Service) resolveClipSource(ctx context.Context, req ClipRequest, reques
 	}
 
 	opt := source.Options{
-		AudioRoot:     s.cfg.AudioRoot,
-		MaxFileSizeMB: s.cfg.MaxFileSizeMB,
+		AudioRoot:        s.cfg.AudioRoot,
+		MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
+		AllowPrivateURLs: s.cfg.AllowPrivateURLs,
 	}
 	if rawSource != "" {
 		resolved, err := source.Resolve(ctx, rawSource, opt)
