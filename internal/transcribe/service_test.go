@@ -125,8 +125,22 @@ func TestTranscribeFilesParallel(t *testing.T) {
 	svc := New(cfg, slog.Default(), nil)
 	svc.client.HTTPClient = srv.Client()
 
+	var progressMsgs []string
+	var progressMu sync.Mutex
 	start := time.Now()
-	outs, err := svc.transcribeFiles(context.Background(), files, Request{}, "cohere-nano", "test")
+	outs, err := svc.transcribeFiles(context.Background(), files, Request{
+		OnProgress: func(done, total float64, message string) {
+			progressMu.Lock()
+			progressMsgs = append(progressMsgs, message)
+			progressMu.Unlock()
+			if total != 4 {
+				t.Errorf("progress total=%v want 4", total)
+			}
+			if done < 1 || done > 4 {
+				t.Errorf("progress done=%v out of range", done)
+			}
+		},
+	}, "cohere-nano", "test")
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +154,11 @@ func TestTranscribeFilesParallel(t *testing.T) {
 	// Serial would be ~320ms; parallel should be well under that.
 	if elapsed > 250*time.Millisecond {
 		t.Fatalf("too slow for parallel chunks: %v (peak=%d)", elapsed, peak.Load())
+	}
+	progressMu.Lock()
+	defer progressMu.Unlock()
+	if len(progressMsgs) != 4 {
+		t.Fatalf("progress events=%d want 4: %#v", len(progressMsgs), progressMsgs)
 	}
 }
 

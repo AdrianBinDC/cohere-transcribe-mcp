@@ -30,6 +30,9 @@ type Config struct {
 	SummarizerAPIKey      string
 	DigestAudioDir        string
 	DigestAudioTTLMinutes int
+	// JSONResponse forces application/json tool responses instead of SSE.
+	// Default false so long tools can emit progress and cancel on disconnect.
+	JSONResponse bool
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -52,6 +55,7 @@ func Load() (Config, error) {
 		SummarizerAPIKey:      strings.TrimSpace(getenv("MCP_SUMMARIZER_API_KEY", "")),
 		DigestAudioDir:        strings.TrimSpace(getenv("MCP_DIGEST_AUDIO_DIR", "")),
 		DigestAudioTTLMinutes: getenvInt("MCP_DIGEST_AUDIO_TTL_MINUTES", 30),
+		JSONResponse:          getenvBool("MCP_JSON_RESPONSE", false),
 	}
 	origins, err := parseAllowedOrigins(os.Getenv("MCP_ALLOWED_ORIGINS"))
 	if err != nil {

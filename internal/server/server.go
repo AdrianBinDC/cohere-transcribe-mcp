@@ -162,7 +162,11 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 
 	var mcpHandler http.Handler = mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return mcpServer
-	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		JSONResponse:                 cfg.JSONResponse, // default false → SSE progress + cancel-on-disconnect
+		PropagateRequestCancellation: true,
+	})
 	// MCP Streamable HTTP MUST reject disallowed Origin headers (DNS rebinding).
 	// Missing Origin (curl / most native clients) remains allowed.
 	mcpHandler = withOriginProtection(mcpHandler, cfg.AllowedOrigins, log)
@@ -240,7 +244,7 @@ func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}, out, nil
 }
 
-func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, *digest.Result, error) {
+func (s *Server) handleDigest(ctx context.Context, req *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, *digest.Result, error) {
 	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
 		Source:          args.Source,
 		Podcast:         args.Podcast,
@@ -249,6 +253,7 @@ func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args 
 		Language:        args.Language,
 		TranscriptMode:  args.TranscriptMode,
 		SummarizerModel: args.SummarizerModel,
+		OnProgress:      mcpProgress(ctx, req),
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
@@ -262,7 +267,7 @@ func (s *Server) handleDigest(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}, out, nil
 }
 
-func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *captions.ExportResult, error) {
+func (s *Server) handleCaptions(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *captions.ExportResult, error) {
 	out, err := s.svc.Captions(ctx, transcribe.Request{
 		Source:         args.Source,
 		Model:          args.Model,
@@ -270,6 +275,7 @@ func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, arg
 		TranscriptMode: args.TranscriptMode,
 		Podcast:        args.Podcast,
 		Episode:        args.Episode,
+		OnProgress:     mcpProgress(ctx, req),
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
@@ -283,7 +289,7 @@ func (s *Server) handleCaptions(ctx context.Context, _ *mcp.CallToolRequest, arg
 	}, out, nil
 }
 
-func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *transcribe.Result, error) {
+func (s *Server) handleTranscribe(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *transcribe.Result, error) {
 	out, err := s.svc.Run(ctx, transcribe.Request{
 		Source:         args.Source,
 		Model:          args.Model,
@@ -291,6 +297,7 @@ func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, a
 		TranscriptMode: args.TranscriptMode,
 		Podcast:        args.Podcast,
 		Episode:        args.Episode,
+		OnProgress:     mcpProgress(ctx, req),
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
@@ -302,6 +309,27 @@ func (s *Server) handleTranscribe(ctx context.Context, _ *mcp.CallToolRequest, a
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
 	}, out, nil
+}
+
+// mcpProgress bridges pipeline callbacks to notifications/progress when the
+// client supplied a progressToken. No token → no notifications (MCP MUST).
+func mcpProgress(ctx context.Context, req *mcp.CallToolRequest) transcribe.Progress {
+	if req == nil || req.Session == nil || req.Params == nil {
+		return nil
+	}
+	token := req.Params.GetProgressToken()
+	if token == nil {
+		return nil
+	}
+	session := req.Session
+	return func(done, total float64, message string) {
+		_ = session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+			ProgressToken: token,
+			Progress:      done,
+			Total:         total,
+			Message:       message,
+		})
+	}
 }
 
 type listSkillsParams struct {
@@ -424,6 +452,7 @@ func (s *Server) ListenAndServe() error {
 		"summarizer_base_url", s.cfg.SummarizerBaseURL,
 		"digest_audio_dir", s.cfg.DigestAudioDir,
 		"digest_audio_ttl_min", s.cfg.DigestAudioTTLMinutes,
+		"json_response", s.cfg.JSONResponse,
 	)
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,

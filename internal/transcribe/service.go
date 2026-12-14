@@ -23,6 +23,10 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
 
+// Progress reports coarse pipeline status to the MCP client (optional).
+// done/total use the same units; total may be 0 when unknown.
+type Progress func(done, total float64, message string)
+
 // Request is the MCP tool input.
 type Request struct {
 	Source         string
@@ -31,6 +35,7 @@ type Request struct {
 	TranscriptMode string
 	Podcast        string
 	Episode        string
+	OnProgress     Progress
 }
 
 // ClipRequest is the MCP tool input for clip.
@@ -61,6 +66,7 @@ type DigestRequest struct {
 	Language        string
 	TranscriptMode  string
 	SummarizerModel string
+	OnProgress      Progress
 }
 
 // Result is returned to the MCP client.
@@ -302,6 +308,7 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		ASR:             fileWords{svc: s},
 		Summarizer:      s.summarizer,
 		Media:           s.mediaOps,
+		Progress:        digest.Progress(req.OnProgress),
 	})
 	if err != nil {
 		s.log.Error("digest", "request_id", requestID, "err", err)
@@ -467,6 +474,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		"in_flight", s.inflight.Load(),
 		"max_in_flight", s.cfg.MaxInFlight,
 	)
+	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
 
 	dlStart := time.Now()
 	resolved, err := source.Resolve(ctx, req.Source, source.Options{
@@ -535,6 +543,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	if media.NeedsSplit(probe, s.cfg.MaxDurationS, s.cfg.MaxFileSizeMB) {
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "split",
 			"audio_duration_s", probe.DurationS, "bytes", probe.SizeBytes)
+		reportProgress(req.OnProgress, 0, 0, "splitting long audio")
 		dir, err := os.MkdirTemp("", "ctm-split-*")
 		if err != nil {
 			return nil, fmt.Errorf("split: %w", err)
@@ -549,6 +558,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	upStart := time.Now()
+	reportProgress(req.OnProgress, 0, float64(len(files)), fmt.Sprintf("transcribing %d chunk(s)", len(files)))
 	outs, err := s.transcribeFiles(ctx, files, req, model, requestID)
 	if err != nil {
 		return nil, err
@@ -619,6 +629,8 @@ func (s *Service) transcribeFiles(ctx context.Context, files []string, req Reque
 	outs := make([]chunkOut, len(files))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.cfg.MaxInFlight)
+	var completed atomic.Int32
+	total := float64(len(files))
 	for i, f := range files {
 		i, f := i, f
 		g.Go(func() error {
@@ -647,6 +659,8 @@ func (s *Service) transcribeFiles(ctx context.Context, files []string, req Reque
 				duration: up.Duration,
 				language: up.Language,
 			}
+			n := completed.Add(1)
+			reportProgress(req.OnProgress, float64(n), total, fmt.Sprintf("transcribed chunk %d/%d", n, len(files)))
 			return nil
 		})
 	}
@@ -654,4 +668,11 @@ func (s *Service) transcribeFiles(ctx context.Context, files []string, req Reque
 		return nil, err
 	}
 	return outs, nil
+}
+
+func reportProgress(fn Progress, done, total float64, message string) {
+	if fn == nil {
+		return
+	}
+	fn(done, total, message)
 }

@@ -159,6 +159,8 @@ func testServerConfig(t *testing.T) config.Config {
 		SummarizerBaseURL:     "http://127.0.0.1:8000",
 		DigestAudioDir:        t.TempDir(),
 		DigestAudioTTLMinutes: 30,
+		// Prefer JSON in unit tests for easy body parsing; production defaults to SSE.
+		JSONResponse: true,
 	}
 }
 
@@ -194,6 +196,23 @@ func postMCP(t *testing.T, h http.Handler, body []byte, method, name string) *ht
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
+}
+
+func TestMCPStreamableSSEDefault(t *testing.T) {
+	cfg := testServerConfig(t)
+	cfg.JSONResponse = false
+	s := New(cfg, slog.Default())
+	rr := postMCP(t, s.Handler(), mcpRPC(t, 1, "tools/list", nil), "tools/list", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	ct := rr.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type=%q want text/event-stream (SSE)", ct)
+	}
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"tools"`)) {
+		t.Fatalf("SSE body missing tools payload: %s", rr.Body.String())
+	}
 }
 
 // TestMCPProtocol20260728 covers Streamable HTTP 2026-07-28 request metadata:
@@ -568,6 +587,7 @@ func TestMCPOriginProtection(t *testing.T) {
 		SummarizerBaseURL:     "http://127.0.0.1:8000",
 		DigestAudioDir:        t.TempDir(),
 		DigestAudioTTLMinutes: 30,
+		JSONResponse:          true,
 	}
 	s := New(cfg, slog.Default())
 	discover := []byte(`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
