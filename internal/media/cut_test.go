@@ -164,17 +164,24 @@ func TestFastSeekArgOrdering(t *testing.T) {
 		}
 	}
 
-	mp3 := cutMP3Args("in.wav", Span{Start: 12.345, End: 20.845}, "out.mp3")
+	mp3 := cutMP3Args("in.wav", Span{Start: 12.345, End: 20.845}, 0, "out.mp3")
 	assertFastSeek(t, mp3, "12.345", "8.500", "in.wav")
-	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", "out.mp3"} {
+	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "48k", "out.mp3"} {
 		if !slices.Contains(mp3, flag) {
 			t.Fatalf("cutMP3Args missing %q: %v", flag, mp3)
 		}
 	}
 
-	seg := cutSegmentArgs("in.wav", Span{Start: 5.0, End: 7.25}, "seg.wav")
+	mp3High := cutMP3Args("in.wav", Span{Start: 12.345, End: 20.845}, 96, "out.mp3")
+	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", "out.mp3"} {
+		if !slices.Contains(mp3High, flag) {
+			t.Fatalf("cutMP3Args(96) missing %q: %v", flag, mp3High)
+		}
+	}
+
+	seg := cutSegmentArgs("in.wav", Span{Start: 5.0, End: 7.25}, "24000", "seg.wav")
 	assertFastSeek(t, seg, "5.000", "2.250", "in.wav")
-	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "44100", "seg.wav"} {
+	for _, flag := range []string{"-vn", "-ac", "1", "-ar", "24000", "seg.wav"} {
 		if !slices.Contains(seg, flag) {
 			t.Fatalf("cutSegmentArgs missing %q: %v", flag, seg)
 		}

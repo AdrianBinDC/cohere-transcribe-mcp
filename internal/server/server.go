@@ -458,6 +458,7 @@ func (s *Server) ListenAndServe() error {
 		"summarizer_base_url", s.cfg.SummarizerBaseURL,
 		"digest_audio_dir", s.cfg.DigestAudioDir,
 		"digest_audio_ttl_min", s.cfg.DigestAudioTTLMinutes,
+		"audio_bitrate_kbps", s.cfg.DigestAudioBitrateKbps,
 		"json_response", s.cfg.JSONResponse,
 	)
 	srv := &http.Server{

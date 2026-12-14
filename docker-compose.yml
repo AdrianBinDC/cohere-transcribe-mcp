@@ -25,6 +25,7 @@ services:
       MCP_SUMMARIZER_MODEL: ${MCP_SUMMARIZER_MODEL:-}
       MCP_DIGEST_AUDIO_DIR: ${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}
       MCP_DIGEST_AUDIO_TTL_MINUTES: ${MCP_DIGEST_AUDIO_TTL_MINUTES:-30}
+      MCP_AUDIO_BITRATE: ${MCP_AUDIO_BITRATE:-48k}
     volumes:
       - mcp-cache:/data
       - ${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}:${MCP_DIGEST_AUDIO_DIR:-/tmp/cohere-transcribe-mcp-digest}
