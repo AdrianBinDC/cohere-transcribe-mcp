@@ -34,6 +34,41 @@ type Span struct {
 	End   float64 `json:"end"`
 }
 
+// DetectSilenceRange runs ffmpeg silencedetect on [start, end] and returns
+// detected quiet windows shifted back onto the original timeline.
+func DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]Span, error) {
+	if start < 0 {
+		start = 0
+	}
+	if end <= start {
+		return nil, nil
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", detectSilenceRangeArgs(path, start, end-start)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("silence: ffmpeg: %w (%s)", err, truncate(stderr.String(), 200))
+	}
+	spans := ParseSilence(stderr.String())
+	for i := range spans {
+		spans[i].Start = roundMillis(spans[i].Start + start)
+		spans[i].End = roundMillis(spans[i].End + start)
+	}
+	return spans, nil
+}
+
+func detectSilenceRangeArgs(path string, start, dur float64) []string {
+	return []string{
+		"-hide_banner",
+		"-ss", fmt.Sprintf("%.3f", start),
+		"-i", path,
+		"-t", fmt.Sprintf("%.3f", dur),
+		"-af", "silencedetect=noise=-35dB:d=0.25",
+		"-f", "null",
+		"-",
+	}
+}
+
 // DetectSilence runs ffmpeg silencedetect and returns detected quiet windows.
 func DetectSilence(ctx context.Context, path string) ([]Span, error) {
 	cmd := exec.CommandContext(ctx, "ffmpeg",
@@ -161,16 +196,7 @@ func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath s
 			continue
 		}
 		part := filepath.Join(work, fmt.Sprintf("keep-%03d.wav", i))
-		cmd := exec.CommandContext(ctx, "ffmpeg",
-			"-hide_banner", "-y",
-			"-i", srcPath,
-			"-ss", fmt.Sprintf("%.3f", sp.Start),
-			"-to", fmt.Sprintf("%.3f", sp.End),
-			"-vn",
-			"-ac", "1",
-			"-ar", "44100",
-			part,
-		)
+		cmd := exec.CommandContext(ctx, "ffmpeg", cutSegmentArgs(srcPath, sp, part)...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -242,18 +268,7 @@ func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) err
 		}
 	}()
 
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-hide_banner", "-y",
-		"-i", srcPath,
-		"-ss", fmt.Sprintf("%.3f", span.Start),
-		"-to", fmt.Sprintf("%.3f", span.End),
-		"-vn",
-		"-ac", "1",
-		"-ar", "44100",
-		"-c:a", "libmp3lame",
-		"-b:a", "96k",
-		tmpPath,
-	)
+	cmd := exec.CommandContext(ctx, "ffmpeg", cutMP3Args(srcPath, span, tmpPath)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -264,6 +279,34 @@ func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) err
 	}
 	cleanupTmp = false
 	return nil
+}
+
+func cutSegmentArgs(srcPath string, span Span, outPath string) []string {
+	return []string{
+		"-hide_banner", "-y",
+		"-ss", fmt.Sprintf("%.3f", span.Start),
+		"-i", srcPath,
+		"-t", fmt.Sprintf("%.3f", span.End-span.Start),
+		"-vn",
+		"-ac", "1",
+		"-ar", "44100",
+		outPath,
+	}
+}
+
+func cutMP3Args(srcPath string, span Span, outPath string) []string {
+	return []string{
+		"-hide_banner", "-y",
+		"-ss", fmt.Sprintf("%.3f", span.Start),
+		"-i", srcPath,
+		"-t", fmt.Sprintf("%.3f", span.End-span.Start),
+		"-vn",
+		"-ac", "1",
+		"-ar", "44100",
+		"-c:a", "libmp3lame",
+		"-b:a", "96k",
+		outPath,
+	}
 }
 
 func escapeConcatPath(p string) string {

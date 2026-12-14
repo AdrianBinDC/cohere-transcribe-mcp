@@ -19,7 +19,10 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
 
-const verifyMargin = 4
+const (
+	verifyMargin      = 4
+	silenceWindowPadS = 3.0
+)
 
 // Record is the 30-day cacheable JSON for one clip. Raw audio is never stored.
 type Record struct {
@@ -46,7 +49,7 @@ type Selector interface {
 // MediaOps abstracts probe, silence, and single-span cutting.
 type MediaOps interface {
 	Probe(ctx context.Context, path string) (*media.Probe, error)
-	DetectSilence(ctx context.Context, path string) ([]media.Span, error)
+	DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]media.Span, error)
 	CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error
 	ReadTags(ctx context.Context, path string) (media.Tags, error)
 }
@@ -57,8 +60,8 @@ func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, er
 	return media.ProbeFile(ctx, path)
 }
 
-func (defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.Span, error) {
-	return media.DetectSilence(ctx, path)
+func (defaultMediaOps) DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]media.Span, error) {
+	return media.DetectSilenceRange(ctx, path, start, end)
 }
 
 func (defaultMediaOps) CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error {
@@ -473,13 +476,18 @@ func snapAndPad(ctx context.Context, req Request, ops MediaOps, ensureAudio func
 	beforeStart, beforeEnd := start, end
 	if req.SnapToSilence {
 		srcPath, aerr := ensureAudio(ctx)
+		winStart := max(0.0, start-silenceWindowPadS)
+		winEnd := end + silenceWindowPadS
+		if duration > 0 && winEnd > duration {
+			winEnd = duration
+		}
 		if aerr != nil {
 			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", aerr.Error())
-		} else if silence, err := ops.DetectSilence(ctx, srcPath); err != nil {
-			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", err.Error())
+		} else if silence, err := ops.DetectSilenceRange(ctx, srcPath, winStart, winEnd); err != nil {
+			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", err.Error(), "window_start", roundMillis(winStart), "window_end", roundMillis(winEnd))
 		} else {
 			snapped := media.SnapSpan(start, end, silence, duration)
-			req.decision("silence", "available", true, "windows", len(silence), "before_start", beforeStart, "before_end", beforeEnd, "after_start", snapped.Start, "after_end", snapped.End, "snapped", snapped.Start != beforeStart || snapped.End != beforeEnd)
+			req.decision("silence", "available", true, "windows", len(silence), "window_start", roundMillis(winStart), "window_end", roundMillis(winEnd), "before_start", beforeStart, "before_end", beforeEnd, "after_start", snapped.Start, "after_end", snapped.End, "snapped", snapped.Start != beforeStart || snapped.End != beforeEnd)
 			start, end = snapped.Start, snapped.End
 		}
 	} else {
