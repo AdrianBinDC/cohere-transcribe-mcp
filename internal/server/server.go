@@ -191,7 +191,7 @@ func withOriginProtection(h http.Handler, trusted []string, log *slog.Logger) ht
 	return protection.Handler(h)
 }
 
-func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, *clip.Result, error) {
+func (s *Server) handleClip(ctx context.Context, req *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, *clip.Result, error) {
 	snap := true
 	if args.SnapToSilence != nil {
 		snap = *args.SnapToSilence
@@ -212,6 +212,7 @@ func (s *Server) handleClip(ctx context.Context, _ *mcp.CallToolRequest, args cl
 		PadBeforeS:      args.PadBeforeS,
 		PadAfterS:       args.PadAfterS,
 		SnapToSilence:   snap,
+		OnProgress:      mcpProgress(ctx, req),
 	})
 	if err != nil {
 		return &mcp.CallToolResult{
