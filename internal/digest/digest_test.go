@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -413,5 +415,109 @@ func TestAudioStoreNestedCleanupAndLookupPath(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "example-podcast")); !os.IsNotExist(err) {
 		t.Fatalf("expected empty parent directory pruned, stat err=%v", err)
+	}
+}
+
+func TestBuildSentencesAbbreviationsAndDecimals(t *testing.T) {
+	makeWords := func(tokens ...string) []captions.Word {
+		words := make([]captions.Word, 0, len(tokens))
+		for i, tok := range tokens {
+			words = append(words, captions.Word{
+				Word:  tok,
+				Start: float64(i),
+				End:   float64(i) + 0.5,
+			})
+		}
+		return words
+	}
+
+	cases := []struct {
+		name   string
+		tokens []string
+		want   []string
+	}{
+		{
+			name:   "acceptance criterion dr and us capital",
+			tokens: []string{"Dr.", "Smith", "visited", "the", "U.S.", "capital."},
+			want:   []string{"Dr. Smith visited the U.S. capital."},
+		},
+		{
+			name:   "titles mr mrs ms prof sen st",
+			tokens: []string{"Mr.", "Lee,", "Mrs.", "Kim,", "Ms.", "Ray,", "Prof.", "Wu,", "Sen.", "Fox,", "and", "St.", "Jude", "met."},
+			want:   []string{"Mr. Lee, Mrs. Kim, Ms. Ray, Prof. Wu, Sen. Fox, and St. Jude met."},
+		},
+		{
+			name:   "initials john f kennedy and jk rowling",
+			tokens: []string{"John", "F.", "Kennedy", "and", "J.", "K.", "Rowling", "spoke."},
+			want:   []string{"John F. Kennedy and J. K. Rowling spoke."},
+		},
+		{
+			name:   "dotted acronyms am pm dc usa mid sentence",
+			tokens: []string{"At", "9", "a.m.", "or", "2", "p.m.", "in", "D.C.", "area", "of", "the", "U.S.A.", "today."},
+			want:   []string{"At 9 a.m. or 2 p.m. in D.C. area of the U.S.A. today."},
+		},
+		{
+			name:   "dotted acronym at sentence end",
+			tokens: []string{"We", "visited", "the", "U.S.", "Next", "week", "we", "left."},
+			want:   []string{"We visited the U.S.", "Next week we left."},
+		},
+		{
+			name:   "latin abbreviations eg ie vs",
+			tokens: []string{"Tools,", "e.g.", "go,", "i.e.", "fast", "ones,", "vs.", "slow", "ones."},
+			want:   []string{"Tools, e.g. go, i.e. fast ones, vs. slow ones."},
+		},
+		{
+			name:   "suffix abbreviation inc mid sentence",
+			tokens: []string{"Acme", "Inc.", "announced", "a", "new", "plan."},
+			want:   []string{"Acme Inc. announced a new plan."},
+		},
+		{
+			name:   "suffix abbreviation inc end of sentence",
+			tokens: []string{"We", "met", "at", "Acme", "Inc.", "The", "firm", "grew."},
+			want:   []string{"We met at Acme Inc.", "The firm grew."},
+		},
+		{
+			name:   "inline decimals and version",
+			tokens: []string{"Pi", "is", "3.14", "and", "cost", "$4.50", "on", "v2.0", "today."},
+			want:   []string{"Pi is 3.14 and cost $4.50 on v2.0 today."},
+		},
+		{
+			name:   "split decimal from asr",
+			tokens: []string{"Pi", "is", "3.", "14", "roughly."},
+			want:   []string{"Pi is 3. 14 roughly."},
+		},
+		{
+			name:   "year end split",
+			tokens: []string{"It", "started", "in", "2024.", "The", "next", "year", "was", "busy."},
+			want:   []string{"It started in 2024.", "The next year was busy."},
+		},
+		{
+			name:   "normal period exclamation question and quotes",
+			tokens: []string{"First.", `Wait!"`, "(Really?)", "Yes."},
+			want:   []string{"First.", `Wait!"`, "(Really?)", "Yes."},
+		},
+		{
+			name:   "ellipsis mid sentence vs sentence end",
+			tokens: []string{"Well...", "maybe", "later.", "Done...", "Next", "topic."},
+			want:   []string{"Well... maybe later.", "Done...", "Next topic."},
+		},
+		{
+			name:   "empty tokens skipped before next token lookahead",
+			tokens: []string{"Dr.", " ", "", "Smith", "arrived."},
+			want:   []string{"Dr. Smith arrived."},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sents := BuildSentences(makeWords(tc.tokens...))
+			got := make([]string, len(sents))
+			for i, s := range sents {
+				got[i] = s.Text
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("BuildSentences(%q)\ngot:  %#v\nwant: %#v", strings.Join(tc.tokens, " "), got, tc.want)
+			}
+		})
 	}
 }
