@@ -61,22 +61,23 @@ type MediaOps interface {
 
 type defaultMediaOps struct {
 	bitrateKbps int
+	log         *slog.Logger
 }
 
-func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
-	return media.ProbeFile(ctx, path)
+func (o defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
+	return media.ProbeFile(ctx, o.log, path)
 }
 
-func (defaultMediaOps) DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]media.Span, error) {
-	return media.DetectSilenceRange(ctx, path, start, end)
+func (o defaultMediaOps) DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]media.Span, error) {
+	return media.DetectSilenceRange(ctx, o.log, path, start, end)
 }
 
 func (o defaultMediaOps) CutMP3(ctx context.Context, srcPath string, span media.Span, destPath string) error {
-	return media.CutMP3WithBitrate(ctx, srcPath, span, destPath, o.bitrateKbps)
+	return media.CutMP3WithBitrate(ctx, o.log, srcPath, span, destPath, o.bitrateKbps)
 }
 
-func (defaultMediaOps) ReadTags(ctx context.Context, path string) (media.Tags, error) {
-	return media.ReadTags(ctx, path)
+func (o defaultMediaOps) ReadTags(ctx context.Context, path string) (media.Tags, error) {
+	return media.ReadTags(ctx, o.log, path)
 }
 
 // CacheHits reports which cached artifacts were reused.
@@ -199,7 +200,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 	ops := req.Media
 	if ops == nil {
-		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps}
+		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps, log: req.log()}
 	}
 	_, _ = req.Audio.CleanupExpired()
 

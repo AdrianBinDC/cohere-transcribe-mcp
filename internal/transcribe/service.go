@@ -205,7 +205,7 @@ func (s *Service) wordsForFile(ctx context.Context, path, model, language, trans
 }
 
 func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress) (*digest.TranscriptData, error) {
-	probe, err := media.ProbeFile(ctx, path)
+	probe, err := media.ProbeFile(ctx, s.log, path)
 	if err != nil {
 		probe = &media.Probe{}
 	}
@@ -218,7 +218,7 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 			return nil, fmt.Errorf("split: %w", err)
 		}
 		cleanup = dir
-		parts, err := media.SplitSilence(ctx, path, dir, s.cfg.MaxDurationS)
+		parts, err := media.SplitSilence(ctx, s.log, path, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, err
@@ -272,7 +272,7 @@ func (s *Service) verboseFiles(ctx context.Context, files []string, model, langu
 			langs[i] = res.Language
 
 			dur := res.Duration
-			if part, err := media.ProbeFile(gctx, f); err == nil && part.DurationS > 0 {
+			if part, err := media.ProbeFile(gctx, s.log, f); err == nil && part.DurationS > 0 {
 				dur = part.DurationS
 			}
 			durations[i] = dur
@@ -658,7 +658,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	_, _, byteCount := prep.SourceInfo()
 
 	probeStart := time.Now()
-	probe, err := media.ProbeFile(ctx, audioPath)
+	probe, err := media.ProbeFile(ctx, s.log, audioPath)
 	probeMS := time.Since(probeStart).Milliseconds()
 	if err != nil {
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
@@ -675,7 +675,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			return nil, fmt.Errorf("split: %w", err)
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		parts, err := media.SplitSilence(ctx, audioPath, dir, s.cfg.MaxDurationS)
+		parts, err := media.SplitSilence(ctx, s.log, audioPath, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			s.log.Error("transcribe", "request_id", requestID, "stage", "split", "err", err)
 			return nil, err

@@ -228,7 +228,7 @@ func (s *Service) readTags(ctx context.Context, path string) (media.Tags, error)
 	if s.clipMediaOps != nil {
 		return s.clipMediaOps.ReadTags(ctx, path)
 	}
-	return media.ReadTags(ctx, path)
+	return media.ReadTags(ctx, s.log, path)
 }
 
 type preparedSource struct {
@@ -302,6 +302,7 @@ func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
 		AudioRoot:        p.svc.cfg.AudioRoot,
 		MaxFileSizeMB:    p.svc.cfg.MaxFileSizeMB,
 		AllowPrivateURLs: p.svc.cfg.AllowPrivateURLs,
+		Logger:           p.svc.log,
 	})
 	if err != nil {
 		return "", err
@@ -339,6 +340,7 @@ func (s *Service) prepareSource(ctx context.Context, tool, rawSource, wantHash, 
 			AudioRoot:        s.cfg.AudioRoot,
 			MaxFileSizeMB:    s.cfg.MaxFileSizeMB,
 			AllowPrivateURLs: s.cfg.AllowPrivateURLs,
+			Logger:           s.log,
 		})
 		if err != nil {
 			return nil, err

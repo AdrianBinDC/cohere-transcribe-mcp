@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,6 +16,33 @@ import (
 	"strings"
 	"time"
 )
+
+// errKind mirrors logging.ErrKind for this package's sentinels. It lives
+// here to avoid an import cycle: logging imports source, not vice versa.
+func errKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrSourceNotFound):
+		return "source_not_found"
+	case errors.Is(err, ErrPathDenied):
+		return "path_denied"
+	case errors.Is(err, ErrSourceUnavailable):
+		return "source_unavailable"
+	case errors.Is(err, ErrURLBlocked):
+		return "url_blocked"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return "transport"
+	}
+	return "error"
+}
 
 const maxRedirects = 10
 
@@ -52,18 +80,32 @@ type Options struct {
 	MaxFileSizeMB    int64
 	HTTPClient       *http.Client
 	AllowPrivateURLs bool
+	Logger           *slog.Logger
 }
 
 // Resolve turns source into a local file. Caller must run Cleanup when done.
 func Resolve(ctx context.Context, source string, opt Options) (*Resolved, error) {
+	start := time.Now()
+	log := opt.Logger
+	if log == nil {
+		log = slog.Default()
+	}
 	source = strings.TrimSpace(source)
 	if source == "" {
 		return nil, fmt.Errorf("resolve: source is empty")
 	}
 	if isURL(source) {
-		return downloadURL(ctx, source, opt)
+		resolved, err := downloadURL(ctx, source, opt, log)
+		if err == nil && resolved != nil {
+			log.Debug("source resolved", "source_kind", resolved.SourceKind, "host", resolved.Host, "bytes", resolved.Bytes, "duration_ms", time.Since(start).Milliseconds())
+		}
+		return resolved, err
 	}
-	return resolvePath(source, opt)
+	resolved, err := resolvePath(source, opt)
+	if err == nil && resolved != nil {
+		log.Debug("source resolved", "source_kind", resolved.SourceKind, "host", "", "bytes", resolved.Bytes, "duration_ms", time.Since(start).Milliseconds())
+	}
+	return resolved, err
 }
 
 func isURL(s string) bool {
@@ -90,12 +132,12 @@ func resolvePath(source string, opt Options) (*Resolved, error) {
 	st, err := os.Stat(target)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %s", ErrSourceNotFound, abs)
+			return nil, fmt.Errorf("%w", ErrSourceNotFound)
 		}
-		return nil, fmt.Errorf("path: %s: %w", abs, err)
+		return nil, fmt.Errorf("path: %w", err)
 	}
 	if st.IsDir() {
-		return nil, fmt.Errorf("path: %s is a directory", abs)
+		return nil, fmt.Errorf("path: is a directory")
 	}
 	maxBytes := opt.MaxFileSizeMB * 1024 * 1024
 	if maxBytes > 0 && st.Size() > maxBytes {
@@ -121,20 +163,20 @@ func confinePath(audioRoot, abs string) (string, error) {
 	// Reject lexically outside paths before touching the target on disk so
 	// missing files outside MCP_AUDIO_ROOT never leak existence via ErrSourceNotFound.
 	if !isWithinRoot(rootAbs, abs) && !isWithinRoot(rootReal, abs) {
-		return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+		return "", fmt.Errorf("%w", ErrPathDenied)
 	}
 	realPath, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if escapedViaSymlink(rootReal, abs) {
-				return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+				return "", fmt.Errorf("%w", ErrPathDenied)
 			}
-			return "", fmt.Errorf("%w: %s", ErrSourceNotFound, abs)
+			return "", fmt.Errorf("%w", ErrSourceNotFound)
 		}
-		return "", fmt.Errorf("path: %s: %w", abs, err)
+		return "", fmt.Errorf("path: %w", err)
 	}
 	if !isWithinRoot(rootReal, realPath) {
-		return "", fmt.Errorf("%w: %s", ErrPathDenied, abs)
+		return "", fmt.Errorf("%w", ErrPathDenied)
 	}
 	return realPath, nil
 }
@@ -247,7 +289,9 @@ func safeTransport() *http.Transport {
 	return tr
 }
 
-func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error) {
+func downloadURL(ctx context.Context, raw string, opt Options, log *slog.Logger) (*Resolved, error) {
+	start := time.Now()
+	redirectHops := 0
 	timeout := 10 * time.Minute
 	if opt.HTTPClient != nil && opt.HTTPClient.Timeout > 0 {
 		timeout = opt.HTTPClient.Timeout
@@ -266,6 +310,7 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 		Timeout:   timeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			redirectHops = len(via)
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("download: redirect limit exceeded after %d hops", maxRedirects)
 			}
@@ -278,32 +323,39 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
+		log.Warn("source download", "source_kind", "url", "host", hostOf(raw), "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: %w", err)
 	}
 	req.Header.Set("User-Agent", "cohere-transcribe-mcp/1.0")
 
+	sendStart := time.Now()
 	resp, err := client.Do(req)
+	sendMs := time.Since(sendStart).Milliseconds()
 	if err != nil {
 		host := hostOf(raw)
+		log.Warn("source download", "source_kind", "url", "host", host, "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "redirect_hops", redirectHops)
 		if errors.Is(err, ErrURLBlocked) {
-			return nil, fmt.Errorf("%w (host=%s)", err, host)
+			return nil, fmt.Errorf("%w (host=%s)", ErrURLBlocked, host)
 		}
-		return nil, fmt.Errorf("%w (host=%s): %w", ErrSourceUnavailable, host, err)
+		return nil, fmt.Errorf("%w (host=%s)", ErrSourceUnavailable, host)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	finalHost := resp.Request.URL.Host
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(fmt.Errorf("%w", ErrSourceUnavailable)), "status", resp.StatusCode, "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("%w (host=%s status=%d)", ErrSourceUnavailable, finalHost, resp.StatusCode)
 	}
 
 	maxBytes := opt.MaxFileSizeMB * 1024 * 1024
 	if maxBytes > 0 && resp.ContentLength > maxBytes {
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(fmt.Errorf("%w", ErrSourceUnavailable)), "status", resp.StatusCode, "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: host=%s content-length %d exceeds %d MB", finalHost, resp.ContentLength, opt.MaxFileSizeMB)
 	}
 
 	tmp, err := os.CreateTemp("", "ctm-audio-*")
 	if err != nil {
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: temp file: %w", err)
 	}
 	path := tmp.Name()
@@ -314,20 +366,26 @@ func downloadURL(ctx context.Context, raw string, opt Options) (*Resolved, error
 	if maxBytes > 0 {
 		reader = io.LimitReader(resp.Body, maxBytes+1)
 	}
+	readStart := time.Now()
 	written, err = io.Copy(tmp, reader)
+	readMs := time.Since(readStart).Milliseconds()
 	closeErr := tmp.Close()
 	if err != nil {
 		cleanup()
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "read_ms", readMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: host=%s: %w", finalHost, err)
 	}
 	if closeErr != nil {
 		cleanup()
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(closeErr), "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "read_ms", readMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: host=%s close: %w", finalHost, closeErr)
 	}
 	if maxBytes > 0 && written > maxBytes {
 		cleanup()
+		log.Warn("source download", "source_kind", "url", "host", finalHost, "error_kind", errKind(fmt.Errorf("%w", ErrSourceUnavailable)), "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "read_ms", readMs, "redirect_hops", redirectHops)
 		return nil, fmt.Errorf("download: host=%s exceeded %d MB", finalHost, opt.MaxFileSizeMB)
 	}
+	log.Debug("source download", "source_kind", "url", "host", finalHost, "status", resp.StatusCode, "bytes", written, "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "read_ms", readMs, "redirect_hops", redirectHops)
 
 	return &Resolved{
 		Path:       path,

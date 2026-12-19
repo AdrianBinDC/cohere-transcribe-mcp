@@ -1,9 +1,11 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,8 +38,10 @@ func TestResolvePathJail(t *testing.T) {
 	}
 
 	missing := filepath.Join(root, "does-not-exist.mp3")
-	if _, err := Resolve(context.Background(), missing, Options{AudioRoot: root, MaxFileSizeMB: 1}); !errors.Is(err, ErrSourceNotFound) || !strings.Contains(err.Error(), missing) {
-		t.Fatalf("expected ErrSourceNotFound naming path, got %v", err)
+	if _, err := Resolve(context.Background(), missing, Options{AudioRoot: root, MaxFileSizeMB: 1}); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("expected ErrSourceNotFound, got %v", err)
+	} else if strings.Contains(err.Error(), missing) {
+		t.Fatalf("error must not leak path, got %v", err)
 	}
 }
 
@@ -373,5 +377,34 @@ func TestDownloadPreservesInjectedTransport(t *testing.T) {
 	}
 	if string(b) != "custom-transport-audio" {
 		t.Fatalf("body=%q", b)
+	}
+}
+
+func TestResolvePrivacyMarkerNotLoggedOrInError(t *testing.T) {
+	const marker = "SECRET-MARKER"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(marker))
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	_, err := Resolve(context.Background(), srv.URL+"/SECRET-MARKER.mp3", Options{MaxFileSizeMB: 1, AllowPrivateURLs: true, Logger: log})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("error leaked marker: %v", err)
+	}
+	if strings.Contains(buf.String(), marker) {
+		t.Fatalf("logs leaked marker: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), `"msg":"source download"`) {
+		t.Fatalf("expected source download warn, got %s", buf.String())
+	}
+	// Path kind with marker name must not leak either.
+	root := t.TempDir()
+	if _, err := Resolve(context.Background(), filepath.Join(root, "SECRET-MARKER.mp3"), Options{AudioRoot: root, MaxFileSizeMB: 1, Logger: log}); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatalf("path error leaked marker or wrong: %v", err)
 	}
 }

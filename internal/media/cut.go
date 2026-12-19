@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -36,24 +38,28 @@ type Span struct {
 
 // DetectSilenceRange runs ffmpeg silencedetect on [start, end] and returns
 // detected quiet windows shifted back onto the original timeline.
-func DetectSilenceRange(ctx context.Context, path string, start, end float64) ([]Span, error) {
+func DetectSilenceRange(ctx context.Context, log *slog.Logger, path string, start, end float64) ([]Span, error) {
+	t0 := time.Now()
 	if start < 0 {
 		start = 0
 	}
 	if end <= start {
+		debugMediaOp(log, "ffmpeg", t0, "span_count", 0)
 		return nil, nil
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg", detectSilenceRangeArgs(path, start, end-start)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("silence: ffmpeg: %w (%s)", err, truncate(stderr.String(), 200))
+		warnMediaOp(log, "ffmpeg", t0, err)
+		return nil, fmt.Errorf("silence: ffmpeg: %w", err)
 	}
 	spans := ParseSilence(stderr.String())
 	for i := range spans {
 		spans[i].Start = roundMillis(spans[i].Start + start)
 		spans[i].End = roundMillis(spans[i].End + start)
 	}
+	debugMediaOp(log, "ffmpeg", t0, "span_count", len(spans))
 	return spans, nil
 }
 
@@ -70,7 +76,8 @@ func detectSilenceRangeArgs(path string, start, dur float64) []string {
 }
 
 // DetectSilence runs ffmpeg silencedetect and returns detected quiet windows.
-func DetectSilence(ctx context.Context, path string) ([]Span, error) {
+func DetectSilence(ctx context.Context, log *slog.Logger, path string) ([]Span, error) {
+	t0 := time.Now()
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-hide_banner",
 		"-i", path,
@@ -81,9 +88,12 @@ func DetectSilence(ctx context.Context, path string) ([]Span, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("silence: ffmpeg: %w (%s)", err, truncate(stderr.String(), 200))
+		warnMediaOp(log, "ffmpeg", t0, err)
+		return nil, fmt.Errorf("silence: ffmpeg: %w", err)
 	}
-	return ParseSilence(stderr.String()), nil
+	spans := ParseSilence(stderr.String())
+	debugMediaOp(log, "ffmpeg", t0, "span_count", len(spans))
+	return spans, nil
 }
 
 // ParseSilence extracts silence_start/silence_end pairs from ffmpeg stderr.
@@ -197,23 +207,27 @@ func sampleRateForBitrate(kbps int) string {
 }
 
 // CutAndJoinMP3 extracts keeps from srcPath and joins them into one speech MP3 at destPath.
-func CutAndJoinMP3(ctx context.Context, srcPath string, keeps []Span, destPath string) error {
-	return CutAndJoinMP3WithBitrate(ctx, srcPath, keeps, destPath, DefaultAudioBitrateKbps)
+func CutAndJoinMP3(ctx context.Context, log *slog.Logger, srcPath string, keeps []Span, destPath string) error {
+	return CutAndJoinMP3WithBitrate(ctx, log, srcPath, keeps, destPath, DefaultAudioBitrateKbps)
 }
 
 // CutAndJoinMP3WithBitrate extracts keeps from srcPath and joins them into one speech MP3 at destPath.
-func CutAndJoinMP3WithBitrate(ctx context.Context, srcPath string, keeps []Span, destPath string, bitrateKbps int) error {
+func CutAndJoinMP3WithBitrate(ctx context.Context, log *slog.Logger, srcPath string, keeps []Span, destPath string, bitrateKbps int) error {
+	t0 := time.Now()
 	kbps := normalizeBitrateKbps(bitrateKbps)
 	sampleRate := sampleRateForBitrate(kbps)
 	if len(keeps) == 0 {
+		warnMediaOp(log, "ffmpeg", t0, fmt.Errorf("cut: no keep spans"))
 		return fmt.Errorf("cut: no keep spans")
 	}
 	destDir := filepath.Dir(destPath)
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: mkdir: %w", err)
 	}
 	work, err := os.MkdirTemp("", "ctm-cut-*")
 	if err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: tempdir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(work) }()
@@ -228,20 +242,24 @@ func CutAndJoinMP3WithBitrate(ctx context.Context, srcPath string, keeps []Span,
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("cut: segment %d: %w (%s)", i, err, truncate(stderr.String(), 200))
+			warnMediaOp(log, "ffmpeg", t0, err)
+			return fmt.Errorf("cut: segment %d: %w", i, err)
 		}
 		fmt.Fprintf(&concat, "file '%s'\n", escapeConcatPath(part))
 	}
 	if concat.Len() == 0 {
+		warnMediaOp(log, "ffmpeg", t0, fmt.Errorf("cut: no valid keep spans"))
 		return fmt.Errorf("cut: no valid keep spans")
 	}
 	listing := filepath.Join(work, "concat.txt")
 	if err := os.WriteFile(listing, []byte(concat.String()), 0o600); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: concat list: %w", err)
 	}
 
 	tmpFile, err := os.CreateTemp(destDir, ".digest-*.tmp.mp3")
 	if err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: temp output: %w", err)
 	}
 	tmpPath := tmpFile.Name()
@@ -265,31 +283,38 @@ func CutAndJoinMP3WithBitrate(ctx context.Context, srcPath string, keeps []Span,
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("cut: join mp3: %w (%s)", err, truncate(stderr.String(), 200))
+		warnMediaOp(log, "ffmpeg", t0, err)
+		return fmt.Errorf("cut: join mp3: %w", err)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: rename: %w", err)
 	}
 	cleanupTmp = false
+	debugMediaOp(log, "ffmpeg", t0, "keep_count", len(keeps))
 	return nil
 }
 
 // CutMP3 extracts one span from srcPath into a mono speech MP3 at destPath.
-func CutMP3(ctx context.Context, srcPath string, span Span, destPath string) error {
-	return CutMP3WithBitrate(ctx, srcPath, span, destPath, DefaultAudioBitrateKbps)
+func CutMP3(ctx context.Context, log *slog.Logger, srcPath string, span Span, destPath string) error {
+	return CutMP3WithBitrate(ctx, log, srcPath, span, destPath, DefaultAudioBitrateKbps)
 }
 
 // CutMP3WithBitrate extracts one span from srcPath into a mono speech MP3 at destPath.
-func CutMP3WithBitrate(ctx context.Context, srcPath string, span Span, destPath string, bitrateKbps int) error {
+func CutMP3WithBitrate(ctx context.Context, log *slog.Logger, srcPath string, span Span, destPath string, bitrateKbps int) error {
+	t0 := time.Now()
 	if span.End <= span.Start {
+		warnMediaOp(log, "ffmpeg", t0, fmt.Errorf("cut: invalid span"))
 		return fmt.Errorf("cut: invalid span")
 	}
 	destDir := filepath.Dir(destPath)
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: mkdir: %w", err)
 	}
 	tmpFile, err := os.CreateTemp(destDir, ".clip-*.tmp.mp3")
 	if err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: temp output: %w", err)
 	}
 	tmpPath := tmpFile.Name()
@@ -305,12 +330,15 @@ func CutMP3WithBitrate(ctx context.Context, srcPath string, span Span, destPath 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("cut: clip mp3: %w (%s)", err, truncate(stderr.String(), 200))
+		warnMediaOp(log, "ffmpeg", t0, err)
+		return fmt.Errorf("cut: clip mp3: %w", err)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
 		return fmt.Errorf("cut: rename: %w", err)
 	}
 	cleanupTmp = false
+	debugMediaOp(log, "ffmpeg", t0, "audio_duration_s", span.End-span.Start)
 	return nil
 }
 
