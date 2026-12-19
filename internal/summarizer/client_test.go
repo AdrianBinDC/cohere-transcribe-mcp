@@ -44,6 +44,67 @@ func TestChatDisablesThinking(t *testing.T) {
 	}
 }
 
+func TestChatRetriesWithDoubledBudgetOnLengthTruncation(t *testing.T) {
+	var budgets []float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		budget, _ := body["max_tokens"].(float64)
+		budgets = append(budgets, budget)
+		if budget < 8192 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"finish_reason": "length", "message": map[string]any{"content": ""}},
+				},
+				"usage": map[string]any{"completion_tokens": int(budget)},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]any{"content": "Recovered summary."}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Model: "local-model", HTTPClient: srv.Client()}
+	out, err := c.FullSummary(context.Background(), "local-model", "Episode 42 transcript.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "Recovered summary." {
+		t.Fatalf("out=%q", out)
+	}
+	if len(budgets) != 3 || budgets[0] != 2048 || budgets[1] != 4096 || budgets[2] != 8192 {
+		t.Fatalf("budgets=%v, want [2048 4096 8192]", budgets)
+	}
+}
+
+func TestChatEmptyContentWithoutLengthDoesNotRetry(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]any{"content": ""}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, Model: "local-model", HTTPClient: srv.Client()}
+	_, err := c.FullSummary(context.Background(), "local-model", "Episode 42 transcript.")
+	if err == nil || !strings.Contains(err.Error(), "empty response content") {
+		t.Fatalf("err=%v, want empty response content", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d, want 1", calls)
+	}
+}
+
 func TestResolveModelAutoDetectsFromModelsEndpoint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
