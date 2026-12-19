@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -185,5 +186,50 @@ func TestLoadAudioBitrate(t *testing.T) {
 		if _, err := Load(); err == nil {
 			t.Fatalf("expected error for MCP_AUDIO_BITRATE=%q", bad)
 		}
+	}
+}
+
+func TestLoadLogLevelAndFormat(t *testing.T) {
+	cases := []struct {
+		level  string
+		format string
+		wantL  slog.Level
+		wantF  string
+	}{
+		{"", "", slog.LevelInfo, "json"},
+		{"debug", "json", slog.LevelDebug, "json"},
+		{"DEBUG", "Text", slog.LevelDebug, "text"},
+		{"info", "JSON", slog.LevelInfo, "json"},
+		{"warn", "text", slog.LevelWarn, "text"},
+		{"error", "json", slog.LevelError, "json"},
+		{" debug ", " text ", slog.LevelDebug, "text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.level+"/"+tc.format, func(t *testing.T) {
+			t.Setenv("MCP_LOG_LEVEL", tc.level)
+			t.Setenv("MCP_LOG_FORMAT", tc.format)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(%q,%q): %v", tc.level, tc.format, err)
+			}
+			if cfg.LogLevel != tc.wantL {
+				t.Fatalf("LogLevel=%v want %v", cfg.LogLevel, tc.wantL)
+			}
+			if cfg.LogFormat != tc.wantF {
+				t.Fatalf("LogFormat=%q want %q", cfg.LogFormat, tc.wantF)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsBadLogLevelAndFormat(t *testing.T) {
+	t.Setenv("MCP_LOG_LEVEL", "verbose")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for bad MCP_LOG_LEVEL")
+	}
+	t.Setenv("MCP_LOG_LEVEL", "")
+	t.Setenv("MCP_LOG_FORMAT", "yaml")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for bad MCP_LOG_FORMAT")
 	}
 }

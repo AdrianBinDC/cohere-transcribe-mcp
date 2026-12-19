@@ -11,6 +11,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/source"
 )
@@ -215,7 +216,7 @@ func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved,
 
 	if hasStore && ms != nil {
 		if err := ms.UpsertMetadata(ctx, meta); err != nil {
-			s.log.Warn("metadata upsert failed", "content_hash", shortHash(contentHash), "err", err)
+			s.log.Warn("metadata upsert failed", "content_hash", logging.ShortHash(contentHash), "err", err)
 		} else if merged, ok, err := ms.GetMetadata(ctx, contentHash); err == nil && ok {
 			return merged
 		}
@@ -295,7 +296,7 @@ func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if kind == "url" {
-		p.svc.log.Info(p.tool+" decision", "request_id", p.requestID, "stage", "retrieve", "kind", "url", "content_hash", shortHash(p.contentHash))
+		p.svc.log.Info(p.tool+" decision", "request_id", p.requestID, "stage", "retrieve", "kind", "url", "content_hash", logging.ShortHash(p.contentHash))
 	}
 	resolved, err := source.Resolve(ctx, chosen, source.Options{
 		AudioRoot:        p.svc.cfg.AudioRoot,
@@ -313,7 +314,7 @@ func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
 	// DAI guard: never reuse cached timestamps against audio whose bytes changed.
 	if actualHash != p.meta.ContentHash {
 		resolved.Cleanup()
-		return "", fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, shortHash(p.meta.ContentHash), shortHash(actualHash))
+		return "", fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, logging.ShortHash(p.meta.ContentHash), logging.ShortHash(actualHash))
 	}
 	if strings.TrimSpace(p.podcastHint) != "" || strings.TrimSpace(p.episodeHint) != "" {
 		p.meta = p.svc.recordMetadata(ctx, resolved, chosen, p.meta.ContentHash, p.meta.DurationSeconds, p.podcastHint, p.episodeHint)
@@ -404,11 +405,4 @@ func pickStoredSource(meta AudioMetadata) (string, string, error) {
 		return meta.SourceURL, "url", nil
 	}
 	return "", "", fmt.Errorf("%w: no stored source for %s", source.ErrSourceNotFound, meta.ContentHash)
-}
-
-func shortHash(h string) string {
-	if len(h) > 12 {
-		return h[:12]
-	}
-	return h
 }

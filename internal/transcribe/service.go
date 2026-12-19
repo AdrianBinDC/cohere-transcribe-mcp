@@ -19,6 +19,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
@@ -388,7 +389,7 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	}
 	s.log.Info("digest done",
 		"request_id", requestID,
-		"content_hash", shortHash(contentHash),
+		"content_hash", logging.ShortHash(contentHash),
 		"source_kind", sourceKind,
 		"host", host,
 		"orig_duration_s", out.OriginalDurationSeconds,
@@ -571,7 +572,7 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 	}
 	s.log.Info("captions done",
 		"request_id", requestID,
-		"content_hash", shortHash(contentHash),
+		"content_hash", logging.ShortHash(contentHash),
 		"cache_hit", out.CacheHit,
 		"total_ms", time.Since(start).Milliseconds(),
 	)
