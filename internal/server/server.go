@@ -90,7 +90,7 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	}
 	var store transcribe.Store
 	if cfg.CacheEnabled {
-		db, err := cache.Open(cfg.CacheDB, cfg.CacheTTL())
+		db, err := cache.Open(cfg.CacheDB, cfg.CacheTTL(), log)
 		if err != nil {
 			log.Error("cache open failed; continuing without cache", "path", cfg.CacheDB, "err", err)
 		} else {

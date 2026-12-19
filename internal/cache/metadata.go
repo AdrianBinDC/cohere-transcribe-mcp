@@ -12,6 +12,17 @@ import (
 
 // GetMetadata returns stored audio metadata for contentHash when present and fresh.
 func (db *DB) GetMetadata(ctx context.Context, contentHash string) (transcribe.AudioMetadata, bool, error) {
+	start := time.Now()
+	m, ok, err := db.getMetadataImpl(ctx, contentHash)
+	if err != nil {
+		db.warnCacheOp("audio_metadata", "get", start, err)
+	} else {
+		db.debugCacheOp("audio_metadata", "get", start, &ok)
+	}
+	return m, ok, err
+}
+
+func (db *DB) getMetadataImpl(ctx context.Context, contentHash string) (transcribe.AudioMetadata, bool, error) {
 	contentHash = strings.TrimSpace(contentHash)
 	if contentHash == "" {
 		return transcribe.AudioMetadata{}, false, nil
@@ -44,6 +55,17 @@ FROM audio_metadata WHERE content_hash = ?`, contentHash).Scan(
 // UpsertMetadata inserts or merges audio metadata for m.ContentHash without clobbering
 // previously discovered URLs, tags, or non-generic podcast/episode names.
 func (db *DB) UpsertMetadata(ctx context.Context, m transcribe.AudioMetadata) error {
+	start := time.Now()
+	err := db.upsertMetadataImpl(ctx, m)
+	if err != nil {
+		db.warnCacheOp("audio_metadata", "put", start, err)
+	} else {
+		db.debugCacheOp("audio_metadata", "put", start, nil)
+	}
+	return err
+}
+
+func (db *DB) upsertMetadataImpl(ctx context.Context, m transcribe.AudioMetadata) error {
 	m.ContentHash = strings.TrimSpace(m.ContentHash)
 	if m.ContentHash == "" {
 		return fmt.Errorf("cache: upsert metadata: empty content_hash")
@@ -145,6 +167,17 @@ func shouldReplaceName(existingSlug, incomingSlug, generic string) bool {
 
 // SearchMetadata returns fresh audio metadata records matching q, enriched with cache status.
 func (db *DB) SearchMetadata(ctx context.Context, q transcribe.MetadataQuery) ([]transcribe.MetadataMatch, error) {
+	start := time.Now()
+	matches, err := db.searchMetadataImpl(ctx, q)
+	if err != nil {
+		db.warnCacheOp("audio_metadata", "search", start, err)
+	} else {
+		db.debugCacheOp("audio_metadata", "search", start, nil)
+	}
+	return matches, err
+}
+
+func (db *DB) searchMetadataImpl(ctx context.Context, q transcribe.MetadataQuery) ([]transcribe.MetadataMatch, error) {
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 20
