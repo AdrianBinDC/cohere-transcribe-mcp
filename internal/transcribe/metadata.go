@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
@@ -166,6 +167,7 @@ func (s *Service) clipStoreFor(contentHash string) clip.Store {
 // recordMetadata extracts container tags once per content hash, resolves display names
 // and slugs, and upserts the record into SQLite. Never fails the parent audio call.
 func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved, rawSource, contentHash string, durationS float64, podcastHint, episodeHint string) AudioMetadata {
+	start := time.Now()
 	if resolved == nil || contentHash == "" {
 		return AudioMetadata{}
 	}
@@ -216,7 +218,7 @@ func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved,
 
 	if hasStore && ms != nil {
 		if err := ms.UpsertMetadata(ctx, meta); err != nil {
-			s.log.Warn("metadata upsert failed", "content_hash", logging.ShortHash(contentHash), "err", err)
+			s.log.Warn("metadata upsert failed", "content_hash", logging.ShortHash(contentHash), "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "err", err)
 		} else if merged, ok, err := ms.GetMetadata(ctx, contentHash); err == nil && ok {
 			return merged
 		}

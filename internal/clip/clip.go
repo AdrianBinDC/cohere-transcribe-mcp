@@ -15,6 +15,7 @@ import (
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
@@ -170,7 +171,7 @@ func (req Request) log() *slog.Logger {
 func (req Request) decision(stage string, attrs ...any) {
 	args := []any{"request_id", req.RequestID, "stage", stage}
 	args = append(args, attrs...)
-	req.log().Info("clip decision", args...)
+	req.log().Debug("clip decision", args...)
 }
 
 // NormalizeQuery collapses whitespace and lowercases a query for cache keys.
@@ -311,7 +312,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 			rec, err = resolveRange(ctx, req, ops, ensureAudioPath, words, origDur)
 		}
 		if err != nil {
-			req.decision("reject", "err", err.Error())
+			req.decision("reject", "error_kind", logging.ErrKind(err))
 			return nil, err
 		}
 		if req.Clips != nil && req.ContentHash != "" {
@@ -322,11 +323,11 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 
 	names := NameClip(podcastSlug, episodeSlug, rec.ClipText, query, rec.StartSeconds, rec.EndSeconds, clipKey)
 	dest := filepath.Join(req.Audio.Dir, names.RelativePath())
-	req.decision("audio_name", "podcast", names.Podcast, "episode", names.Episode, "filename", names.Filename)
+	req.decision("audio_name")
 	audioPath, expiresAt, audioHit := req.Audio.LookupPath(dest)
 	if audioHit {
 		hits.Audio = true
-		req.decision("audio", "audio_cache", "hit", "audio_path", audioPath)
+		req.decision("audio", "audio_cache", "hit")
 	} else {
 		req.decision("audio", "audio_cache", "miss", "rebuild", hits.Clip, "start_seconds", rec.StartSeconds, "end_seconds", rec.EndSeconds)
 		srcPath, aerr := ensureAudioPath(ctx)
@@ -339,7 +340,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		}
 		audioPath = dest
 		expiresAt = req.Audio.ExpiresAt(dest)
-		req.decision("audio", "audio_cache", "wrote", "audio_path", audioPath)
+		req.decision("audio", "audio_cache", "wrote")
 		report(totalStages, totalStages, "clip ready")
 	}
 
@@ -388,7 +389,7 @@ func resolveRange(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 		text = digest.KeptText(words, []digest.KeepRange{{Start: start, End: end}})
 		req.decision("clip_text", "source", "cached_words", "chars", len(text))
 	} else {
-		req.decision("clip_text", "source", "none", "reason", "word timestamps not cached")
+		req.decision("clip_text", "source", "none")
 	}
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: "explicit timestamps", Verified: false}, nil
 }
@@ -436,7 +437,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 
 	anchorFirst, anchorLast, hasAnchor := AnchorQuote(query, sents)
 	if hasAnchor {
-		req.decision("anchor", "matched", true, "first", anchorFirst, "last", anchorLast, "text", sentenceSpanText(sents, anchorFirst, anchorLast))
+		req.decision("anchor", "matched", true, "first", anchorFirst, "last", anchorLast)
 	} else {
 		req.decision("anchor", "matched", false)
 	}
@@ -451,7 +452,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 	if last < first {
 		first, last = last, first
 	}
-	req.decision("choose", "first", first, "last", last, "reason", choice.Reason, "start_seconds", sents[first].Start, "end_seconds", sents[last].End, "text", sentenceSpanText(sents, first, last))
+	req.decision("choose", "first", first, "last", last, "start_seconds", sents[first].Start, "end_seconds", sents[last].End)
 
 	winFirst := clampInt(first-verifyMargin, 0, len(sents)-1)
 	winLast := clampInt(last+verifyMargin, 0, len(sents)-1)
@@ -464,7 +465,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 		return Record{}, err
 	}
 	if !verdict.Match {
-		req.decision("verify", "match", false, "reason", verdict.Reason, "first", first, "last", last)
+		req.decision("verify", "match", false, "first", first, "last", last)
 		return Record{}, fmt.Errorf("clip: candidate did not match the query")
 	}
 	if verdict.HasRange {
@@ -473,10 +474,10 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 		if nl < nf {
 			nf, nl = nl, nf
 		}
-		req.decision("verify", "match", true, "refined", nf != first || nl != last, "first", nf, "last", nl, "reason", verdict.Reason)
+		req.decision("verify", "match", true, "refined", nf != first || nl != last, "first", nf, "last", nl)
 		first, last = nf, nl
 	} else {
-		req.decision("verify", "match", true, "refined", false, "first", first, "last", last, "reason", verdict.Reason)
+		req.decision("verify", "match", true, "refined", false, "first", first, "last", last)
 	}
 
 	if req.MaxDurationS > 0 {
@@ -494,7 +495,7 @@ func resolveQuery(ctx context.Context, req Request, ops MediaOps, ensureAudio fu
 	if reason == "" {
 		reason = strings.TrimSpace(choice.Reason)
 	}
-	req.decision("final", "first", first, "last", last, "start_seconds", start, "end_seconds", end, "reason", reason)
+	req.decision("final", "first", first, "last", last, "start_seconds", start, "end_seconds", end)
 	return Record{StartSeconds: start, EndSeconds: end, ClipText: text, Reason: reason, Verified: true}, nil
 }
 
@@ -508,9 +509,9 @@ func snapAndPad(ctx context.Context, req Request, ops MediaOps, ensureAudio func
 			winEnd = duration
 		}
 		if aerr != nil {
-			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", aerr.Error())
+			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "error_kind", logging.ErrKind(aerr))
 		} else if silence, err := ops.DetectSilenceRange(ctx, srcPath, winStart, winEnd); err != nil {
-			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "err", err.Error(), "window_start", roundMillis(winStart), "window_end", roundMillis(winEnd))
+			req.decision("silence", "available", false, "fallback", "word_or_requested_edges", "error_kind", logging.ErrKind(err), "window_start", roundMillis(winStart), "window_end", roundMillis(winEnd))
 		} else {
 			snapped := media.SnapSpan(start, end, silence, duration)
 			req.decision("silence", "available", true, "windows", len(silence), "window_start", roundMillis(winStart), "window_end", roundMillis(winEnd), "before_start", beforeStart, "before_end", beforeEnd, "after_start", snapped.Start, "after_end", snapped.End, "snapped", snapped.Start != beforeStart || snapped.End != beforeEnd)
@@ -584,21 +585,6 @@ func normalizeMatch(s string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
-}
-
-func sentenceSpanText(sents []summarizer.Sentence, first, last int) string {
-	if first < 0 || last >= len(sents) || last < first {
-		return ""
-	}
-	parts := make([]string, 0, last-first+1)
-	for i := first; i <= last; i++ {
-		parts = append(parts, sents[i].Text)
-	}
-	text := strings.Join(parts, " ")
-	if len(text) > 240 {
-		return text[:240]
-	}
-	return text
 }
 
 func clampInt(v, lo, hi int) int {

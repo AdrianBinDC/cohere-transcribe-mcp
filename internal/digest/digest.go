@@ -187,6 +187,7 @@ func CacheKey(contentHash, model, language, transcriptMode, summarizerModel stri
 
 // Run executes the digest pipeline with full cache reuse and 30-minute MP3 rebuilds.
 func Run(ctx context.Context, req Request) (*Result, error) {
+	start := time.Now()
 	if req.Summarizer == nil {
 		return nil, fmt.Errorf("digest: missing summarizer")
 	}
@@ -529,6 +530,16 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		removedDur = 0
 	}
 
+	req.log().Debug("digest timings",
+		"request_id", req.RequestID,
+		"asr_ms", timings.ASRMs,
+		"full_summary_ms", timings.FullSummaryMs,
+		"keep_ranges_ms", timings.KeepRangesMs,
+		"silence_ms", timings.SilenceMs,
+		"audio_cut_ms", timings.AudioCutMs,
+		"abbrev_ms", timings.AbbrevMs,
+		"total_ms", time.Since(start).Milliseconds(),
+	)
 	return &Result{
 		FullSummary:                rec.FullSummary,
 		AbbreviatedSummary:         rec.AbbreviatedSummary,

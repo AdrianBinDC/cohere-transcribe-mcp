@@ -266,7 +266,7 @@ func TestAnchorQuoteFindsContainedPhrase(t *testing.T) {
 
 func TestTimestampClipSkipsModelAndASR(t *testing.T) {
 	var buf bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	audio := digest.NewAudioStore(filepath.Join(t.TempDir(), "clips"), 30*time.Minute)
 	asr := &fakeASR{}
 	sel := &fakeSelector{}
@@ -579,4 +579,48 @@ func TestClipProgressStages(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestQueryClipDecisionsAreDebugAndPrivate(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	audioDir := filepath.Join(t.TempDir(), "clips")
+	mediaOps := &fakeMedia{origDuration: 10, cutDuration: 2.4, tags: media.Tags{Album: "Example Podcast", Title: "Episode 42"}}
+	sel := &fakeSelector{
+		choice:  summarizer.ClipChoice{First: 1, Last: 1, Reason: "SECRET-REASON-MARKER"},
+		verdict: summarizer.ClipVerdict{Match: true, First: 1, Last: 1, Reason: "SECRET-VERDICT-MARKER", HasRange: true},
+	}
+	out, err := Run(context.Background(), Request{
+		Path:          "episode.wav",
+		ContentHash:   "abc",
+		TranscriptKey: "words-1",
+		Query:         "SECRET-QUERY-MARKER Acme submitted a delayed report",
+		PodcastHint:   "Example Podcast",
+		EpisodeHint:   "Episode 42",
+		Words:         &memWords{words: map[string][]captions.Word{"words-1": sampleWords()}},
+		Clips:         &memClips{},
+		Audio:         digest.NewAudioStore(audioDir, 30*time.Minute),
+		Selector:      sel,
+		Media:         mediaOps,
+		Log:           log,
+		RequestID:     "req-clip-privacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.AudioPath == "" {
+		t.Fatal("expected audio path in result (not in logs)")
+	}
+	got := buf.String()
+	if !strings.Contains(got, `"msg":"clip decision"`) || !strings.Contains(got, `"level":"DEBUG"`) {
+		t.Fatalf("expected DEBUG clip decision records, got %s", got)
+	}
+	if strings.Contains(got, `"level":"INFO"`) {
+		t.Fatalf("clip decision must not log at Info: %s", got)
+	}
+	for _, forbidden := range []string{"SECRET-QUERY-MARKER", "SECRET-REASON-MARKER", "SECRET-VERDICT-MARKER", "Acme submitted", "Example Podcast", "Episode 42", out.AudioPath, audioDir, `"text":`, `"reason":`, `"audio_path":`} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("log leaked %q in %s", forbidden, got)
+		}
+	}
 }
