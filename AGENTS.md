@@ -37,7 +37,7 @@ Keep these invariants intact when changing code:
 
 - `transcribe` must stay text + duration only — never summarize and never request timestamps.
 - `captions` runs only when captions are requested and shares `word_timestamps` with `digest`.
-- `digest` calls the summarizer with thinking disabled (`chat_template_kwargs: {"enable_thinking": false}`) and must never hardcode show names, episode text, or sponsor names.
+- `digest` calls the summarizer with thinking disabled (`chat_template_kwargs: {"enable_thinking": false}` plus `reasoning_effort: "low"` — the latter is what actually caps reasoning on models that ignore `enable_thinking`) and must never hardcode show names, episode text, or sponsor names.
 - `clip` logs each decision (`clip decision`) for path choice, cache hits, anchor, model selection, verification, silence snap, and audio rebuild. Explicit timestamp clips do not call the local model. Query clips choose the smallest matching sentence range, then check that range against neighboring sentences and tighten the boundaries before the final cut.
 
 ---

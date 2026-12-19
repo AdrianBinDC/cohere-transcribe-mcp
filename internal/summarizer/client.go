@@ -342,10 +342,11 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, max
 
 func (c *Client) chatOnce(ctx context.Context, model string, messages []Message, maxTokens int) (string, string, error) {
 	payload := map[string]any{
-		"model":       model,
-		"messages":    messages,
-		"max_tokens":  maxTokens,
-		"temperature": 0,
+		"model":            model,
+		"messages":         messages,
+		"max_tokens":       maxTokens,
+		"temperature":      0,
+		"reasoning_effort": "low",
 		"chat_template_kwargs": map[string]any{
 			"enable_thinking": false,
 		},

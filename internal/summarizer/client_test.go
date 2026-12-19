@@ -42,6 +42,11 @@ func TestChatDisablesThinking(t *testing.T) {
 	if !ok || kwargs["enable_thinking"] != false {
 		t.Fatalf("expected enable_thinking=false, got %#v", gotBody["chat_template_kwargs"])
 	}
+	// enable_thinking is ignored by some reasoning models; low reasoning
+	// effort is what actually caps reasoning before content is emitted.
+	if gotBody["reasoning_effort"] != "low" {
+		t.Fatalf("expected reasoning_effort=low, got %#v", gotBody["reasoning_effort"])
+	}
 }
 
 func TestChatRetriesWithDoubledBudgetOnLengthTruncation(t *testing.T) {
