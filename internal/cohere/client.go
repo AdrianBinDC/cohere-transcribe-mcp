@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -14,13 +15,30 @@ import (
 	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 )
 
 // Client POSTs multipart audio to /v1/audio/transcriptions.
 type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
+	Log        *slog.Logger
 }
+
+func (c *Client) logger() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
+
+type unreachableError struct{ err error }
+
+func (e *unreachableError) Error() string {
+	return "transcribe: upstream unreachable: " + logging.ErrKind(e.err)
+}
+
+func (e *unreachableError) Unwrap() error { return e.err }
 
 // TranscribeRequest is one upstream transcription call.
 type TranscribeRequest struct {
@@ -164,23 +182,26 @@ func (c *Client) postMultipart(ctx context.Context, req TranscribeRequest, extra
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}
 	}
+	verbose := false
+	for _, kv := range extraFields {
+		if kv[0] == "response_format" {
+			verbose = true
+		}
+	}
+	doStart := time.Now()
 	resp, err := client.Do(httpReq)
+	doMs := time.Since(doStart).Milliseconds()
 	_ = pr.Close()
 	if err != nil {
-		return nil, 0, fmt.Errorf("transcribe: upstream unreachable at %s — is asr ready? (%w)", c.BaseURL, err)
+		c.logger().Warn("cohere transcribe", "model", req.Model, "verbose", verbose, "duration_ms", doMs, "error_kind", logging.ErrKind(err))
+		return nil, 0, &unreachableError{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("transcribe: upstream %d from %s (body=%s)", resp.StatusCode, c.BaseURL, truncate(string(raw), 200))
+		c.logger().Warn("cohere transcribe", "model", req.Model, "verbose", verbose, "status", resp.StatusCode, "body_bytes", len(raw), "duration_ms", doMs, "error_kind", "upstream_status")
+		return nil, resp.StatusCode, fmt.Errorf("transcribe: upstream status %d (body_bytes=%d)", resp.StatusCode, len(raw))
 	}
+	c.logger().Debug("cohere transcribe", "model", req.Model, "verbose", verbose, "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw))
 	return raw, resp.StatusCode, nil
-}
-
-func truncate(s string, n int) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

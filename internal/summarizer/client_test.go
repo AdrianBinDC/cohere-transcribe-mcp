@@ -1,10 +1,15 @@
 package summarizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -82,5 +87,51 @@ func TestParseKeepSelections(t *testing.T) {
 	}
 	if len(sels2) != 1 || sels2[0].HasIndices || sels2[0].Start != 10.5 || sels2[0].End != 22.0 {
 		t.Fatalf("sels2=%#v", sels2)
+	}
+}
+
+func TestChatPrivacyMarkerNotLeaked(t *testing.T) {
+	const marker = "SECRET-MARKER"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(marker))
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	c := &Client{BaseURL: srv.URL, Model: "local-model", HTTPClient: srv.Client(), Log: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	_, err := c.Chat(context.Background(), "local-model", []Message{{Role: "user", Content: marker}}, 100)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), marker) || strings.Contains(buf.String(), marker) || strings.Contains(buf.String(), srv.URL) {
+		t.Fatalf("marker/URL leaked: err=%v logs=%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), `"status":500`) || !strings.Contains(buf.String(), `"body_bytes"`) {
+		t.Fatalf("expected status/body_bytes in warn, got %s", buf.String())
+	}
+	// Unreachable must unwrap and stay sanitized.
+	srv.Close()
+	_, err = c.Chat(context.Background(), "local-model", []Message{{Role: "user", Content: "hi"}}, 100)
+	if err == nil || strings.Contains(err.Error(), srv.URL) {
+		t.Fatalf("unreachable error leaked URL: %v", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("expected errors.As to *url.Error, got %T %v", err, err)
+	}
+}
+
+func TestResolveModelPrivacyMarkerNotLeaked(t *testing.T) {
+	const marker = "SECRET-MARKER"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(marker))
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	c := &Client{BaseURL: srv.URL, HTTPClient: srv.Client(), Log: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	_, err := c.ResolveModel(context.Background(), "")
+	if err == nil || strings.Contains(err.Error(), marker) || strings.Contains(buf.String(), marker) || strings.Contains(buf.String(), srv.URL) {
+		t.Fatalf("marker/URL leaked: err=%v logs=%s", err, buf.String())
 	}
 }

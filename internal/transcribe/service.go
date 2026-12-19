@@ -112,12 +112,14 @@ func New(cfg config.Config, log *slog.Logger, store Store) *Service {
 		client: &cohere.Client{
 			BaseURL:    cfg.BaseURL,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
+			Log:        log,
 		},
 		summarizer: &summarizer.Client{
 			BaseURL:    cfg.SummarizerBaseURL,
 			Model:      cfg.SummarizerModel,
 			APIKey:     cfg.SummarizerAPIKey,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
+			Log:        log,
 		},
 		audioStore: digest.NewAudioStore(cfg.DigestAudioDir, cfg.DigestAudioTTL()),
 		store:      store,
