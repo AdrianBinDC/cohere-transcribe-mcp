@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 )
 
@@ -868,4 +870,47 @@ func TestMCPSSEProgressCaptionsAndClip(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestLogToolCallSuccessAndError(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	s := &Server{cfg: config.Config{}, log: log}
+	s.logToolCall("transcribe", time.Now(), &mcp.CallToolResult{}, nil)
+	if !strings.Contains(buf.String(), `"msg":"mcp tool call"`) || !strings.Contains(buf.String(), `"tool":"transcribe"`) || !strings.Contains(buf.String(), `"duration_ms"`) || !strings.Contains(buf.String(), `"is_error":false`) {
+		t.Fatalf("success record missing: %s", buf.String())
+	}
+	buf.Reset()
+	s.logToolCall("lookup", time.Now(), &mcp.CallToolResult{IsError: true}, nil)
+	if !strings.Contains(buf.String(), `"is_error":true`) || !strings.Contains(buf.String(), `"tool":"lookup"`) {
+		t.Fatalf("error record missing: %s", buf.String())
+	}
+}
+
+func TestOriginRejectionLogging(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := withOriginRejectionLogging(withOriginProtection(next, nil, log), log)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Host = "127.0.0.1:8084"
+	req.Header.Set("Origin", "https://evil.example")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	if !strings.Contains(buf.String(), `"msg":"origin rejected"`) || !strings.Contains(buf.String(), `"level":"WARN"`) {
+		t.Fatalf("expected origin rejected warn, got %s", buf.String())
+	}
+	if strings.Contains(buf.String(), "evil.example") || strings.Contains(buf.String(), "127.0.0.1") {
+		t.Fatalf("log leaked Origin/Host: %s", buf.String())
+	}
+	// Allowed request must not log a rejection.
+	buf.Reset()
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	h.ServeHTTP(httptest.NewRecorder(), req2)
+	if strings.Contains(buf.String(), "origin rejected") {
+		t.Fatalf("unexpected rejection log: %s", buf.String())
+	}
 }

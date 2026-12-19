@@ -17,6 +17,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/skills"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 )
@@ -171,10 +172,52 @@ func New(cfg config.Config, log *slog.Logger) *Server {
 	})
 	// MCP Streamable HTTP MUST reject disallowed Origin headers (DNS rebinding).
 	// Missing Origin (curl / most native clients) remains allowed.
-	mcpHandler = withOriginProtection(mcpHandler, cfg.AllowedOrigins, log)
+	mcpHandler = withOriginRejectionLogging(withOriginProtection(mcpHandler, cfg.AllowedOrigins, log), log)
 	s.mux.Handle("/mcp", mcpHandler)
 	s.mux.Handle("/mcp/", mcpHandler)
+	log.Info("configuration loaded",
+		"listen", cfg.Listen,
+		"model", cfg.Model,
+		"http_timeout_ms", cfg.HTTPTimeout.Milliseconds(),
+		"cache_enabled", cfg.CacheEnabled,
+		"cache_db", cfg.CacheDB,
+		"cache_ttl_days", cfg.CacheTTLDays,
+		"digest_audio_dir", cfg.DigestAudioDir,
+		"digest_audio_ttl_min", cfg.DigestAudioTTLMinutes,
+		"max_in_flight", cfg.MaxInFlight,
+		"log_level", cfg.LogLevel.String(),
+		"log_format", cfg.LogFormat,
+	)
 	return s
+}
+
+func (s *Server) logToolCall(tool string, start time.Time, result *mcp.CallToolResult, err error) {
+	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
+	logging.WithRequest(s.log, requestID, tool).Debug("mcp tool call",
+		"duration_ms", time.Since(start).Milliseconds(),
+		"is_error", err != nil || (result != nil && result.IsError),
+	)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func withOriginRejectionLogging(h http.Handler, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		h.ServeHTTP(rec, r)
+		if rec.status == http.StatusForbidden {
+			log.Warn("origin rejected", "duration_ms", time.Since(start).Milliseconds())
+		}
+	})
 }
 
 // withOriginProtection wraps h with Go's CrossOriginProtection.
@@ -192,6 +235,7 @@ func withOriginProtection(h http.Handler, trusted []string, log *slog.Logger) ht
 }
 
 func (s *Server) handleClip(ctx context.Context, req *mcp.CallToolRequest, args clipArgs) (*mcp.CallToolResult, *clip.Result, error) {
+	start := time.Now()
 	snap := true
 	if args.SnapToSilence != nil {
 		snap = *args.SnapToSilence
@@ -215,18 +259,23 @@ func (s *Server) handleClip(ctx context.Context, req *mcp.CallToolRequest, args 
 		OnProgress:      mcpProgress(ctx, req),
 	})
 	if err != nil {
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
 			IsError: true,
-		}, nil, nil
+		}
+		s.logToolCall("clip", start, result, err)
+		return result, nil, nil
 	}
 	payload, _ := json.MarshalIndent(out, "", "  ")
-	return &mcp.CallToolResult{
+	result := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
-	}, out, nil
+	}
+	s.logToolCall("clip", start, result, nil)
+	return result, out, nil
 }
 
 func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args lookupArgs) (*mcp.CallToolResult, *transcribe.LookupResult, error) {
+	start := time.Now()
 	out, err := s.svc.Lookup(ctx, transcribe.MetadataQuery{
 		ContentHash: args.ContentHash,
 		Source:      args.Source,
@@ -236,18 +285,23 @@ func (s *Server) handleLookup(ctx context.Context, _ *mcp.CallToolRequest, args 
 		Limit:       args.Limit,
 	})
 	if err != nil {
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
 			IsError: true,
-		}, nil, nil
+		}
+		s.logToolCall("lookup", start, result, err)
+		return result, nil, nil
 	}
 	payload, _ := json.MarshalIndent(out, "", "  ")
-	return &mcp.CallToolResult{
+	result := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
-	}, out, nil
+	}
+	s.logToolCall("lookup", start, result, nil)
+	return result, out, nil
 }
 
 func (s *Server) handleDigest(ctx context.Context, req *mcp.CallToolRequest, args digestArgs) (*mcp.CallToolResult, *digest.Result, error) {
+	start := time.Now()
 	out, err := s.svc.Digest(ctx, transcribe.DigestRequest{
 		Source:          args.Source,
 		ContentHash:     args.ContentHash,
@@ -260,18 +314,23 @@ func (s *Server) handleDigest(ctx context.Context, req *mcp.CallToolRequest, arg
 		OnProgress:      mcpProgress(ctx, req),
 	})
 	if err != nil {
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
 			IsError: true,
-		}, nil, nil
+		}
+		s.logToolCall("digest", start, result, err)
+		return result, nil, nil
 	}
 	payload, _ := json.MarshalIndent(out, "", "  ")
-	return &mcp.CallToolResult{
+	result := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
-	}, out, nil
+	}
+	s.logToolCall("digest", start, result, nil)
+	return result, out, nil
 }
 
 func (s *Server) handleCaptions(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *captions.ExportResult, error) {
+	start := time.Now()
 	out, err := s.svc.Captions(ctx, transcribe.Request{
 		Source:         args.Source,
 		ContentHash:    args.ContentHash,
@@ -283,18 +342,23 @@ func (s *Server) handleCaptions(ctx context.Context, req *mcp.CallToolRequest, a
 		OnProgress:     mcpProgress(ctx, req),
 	})
 	if err != nil {
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
 			IsError: true,
-		}, nil, nil
+		}
+		s.logToolCall("captions", start, result, err)
+		return result, nil, nil
 	}
 	payload, _ := json.MarshalIndent(out, "", "  ")
-	return &mcp.CallToolResult{
+	result := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
-	}, out, nil
+	}
+	s.logToolCall("captions", start, result, nil)
+	return result, out, nil
 }
 
 func (s *Server) handleTranscribe(ctx context.Context, req *mcp.CallToolRequest, args transcribeArgs) (*mcp.CallToolResult, *transcribe.Result, error) {
+	start := time.Now()
 	out, err := s.svc.Run(ctx, transcribe.Request{
 		Source:         args.Source,
 		ContentHash:    args.ContentHash,
@@ -306,15 +370,19 @@ func (s *Server) handleTranscribe(ctx context.Context, req *mcp.CallToolRequest,
 		OnProgress:     mcpProgress(ctx, req),
 	})
 	if err != nil {
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
 			IsError: true,
-		}, nil, nil
+		}
+		s.logToolCall("transcribe", start, result, err)
+		return result, nil, nil
 	}
 	payload, _ := json.MarshalIndent(out, "", "  ")
-	return &mcp.CallToolResult{
+	result := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
-	}, out, nil
+	}
+	s.logToolCall("transcribe", start, result, nil)
+	return result, out, nil
 }
 
 // mcpProgress bridges pipeline callbacks to notifications/progress when the
@@ -460,6 +528,10 @@ func (s *Server) ListenAndServe() error {
 		"digest_audio_ttl_min", s.cfg.DigestAudioTTLMinutes,
 		"audio_bitrate_kbps", s.cfg.DigestAudioBitrateKbps,
 		"json_response", s.cfg.JSONResponse,
+		"log_level", s.cfg.LogLevel.String(),
+		"log_format", s.cfg.LogFormat,
+		"max_in_flight", s.cfg.MaxInFlight,
+		"http_timeout_ms", s.cfg.HTTPTimeout.Milliseconds(),
 	)
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,
