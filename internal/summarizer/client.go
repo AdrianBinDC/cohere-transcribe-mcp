@@ -308,7 +308,14 @@ func ParseClipVerdict(raw string) (ClipVerdict, error) {
 	return v, nil
 }
 
+const maxChatTokens = 16384
+
 // Chat sends one chat-completions request with thinking disabled.
+//
+// Reasoning models can spend the whole max_tokens budget on reasoning
+// before emitting any content, returning finish_reason "length" with
+// empty content. On that signal, retry with a doubled budget (up to
+// maxChatTokens) instead of failing the digest.
 func (c *Client) Chat(ctx context.Context, model string, messages []Message, maxTokens int) (string, error) {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return "", fmt.Errorf("summarizer: empty BaseURL (set MCP_SUMMARIZER_BASE_URL)")
@@ -317,6 +324,23 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, max
 	if model == "" {
 		return "", fmt.Errorf("summarizer: empty model (set MCP_SUMMARIZER_MODEL)")
 	}
+	for {
+		content, finishReason, err := c.chatOnce(ctx, model, messages, maxTokens)
+		if err != nil {
+			return "", err
+		}
+		if content != "" {
+			return content, nil
+		}
+		if finishReason != "length" || maxTokens >= maxChatTokens {
+			return "", fmt.Errorf("summarizer: empty response content (finish_reason=%s)", finishReason)
+		}
+		c.logger().Warn("summarizer chat truncated, retrying with larger budget", "model", model, "max_tokens", maxTokens, "message_count", len(messages))
+		maxTokens = min(2*maxTokens, maxChatTokens)
+	}
+}
+
+func (c *Client) chatOnce(ctx context.Context, model string, messages []Message, maxTokens int) (string, string, error) {
 	payload := map[string]any{
 		"model":       model,
 		"messages":    messages,
@@ -328,13 +352,13 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, max
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("summarizer: encode request: %w", err)
+		return "", "", fmt.Errorf("summarizer: encode request: %w", err)
 	}
 
 	endpoint := c.chatURL()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", fmt.Errorf("summarizer: request: %w", err)
+		return "", "", fmt.Errorf("summarizer: request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -346,33 +370,39 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, max
 	doMs := time.Since(doStart).Milliseconds()
 	if err != nil {
 		c.logger().Warn("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "duration_ms", doMs, "error_kind", logging.ErrKind(err))
-		return "", &unreachableError{prefix: "summarizer: upstream unreachable:", err: err}
+		return "", "", &unreachableError{prefix: "summarizer: upstream unreachable:", err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.logger().Warn("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "status", resp.StatusCode, "body_bytes", len(raw), "duration_ms", doMs, "error_kind", "upstream_status")
-		return "", fmt.Errorf("summarizer: upstream status %d (body_bytes=%d)", resp.StatusCode, len(raw))
+		return "", "", fmt.Errorf("summarizer: upstream status %d (body_bytes=%d)", resp.StatusCode, len(raw))
 	}
-	c.logger().Debug("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw))
 	var out struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			CompletionTokens        int `json:"completion_tokens"`
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("summarizer: decode response: %w", err)
+		return "", "", fmt.Errorf("summarizer: decode response: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return "", fmt.Errorf("summarizer: empty choices")
+		return "", "", fmt.Errorf("summarizer: empty choices")
 	}
 	content := strings.TrimSpace(out.Choices[0].Message.Content)
 	if content == "" {
-		return "", fmt.Errorf("summarizer: empty response content")
+		c.logger().Warn("summarizer chat empty content", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "finish_reason", out.Choices[0].FinishReason, "completion_tokens", out.Usage.CompletionTokens, "reasoning_tokens", out.Usage.CompletionTokensDetails.ReasoningTokens, "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw))
 	}
-	return content, nil
+	return content, out.Choices[0].FinishReason, nil
 }
 
 // ParseKeepSelections extracts keep selections from raw JSON (with optional fences or wrapper object).
