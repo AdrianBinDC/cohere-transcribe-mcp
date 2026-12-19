@@ -85,7 +85,7 @@ func TestChatRetriesWithDoubledBudgetOnLengthTruncation(t *testing.T) {
 
 func TestChatEmptyContentWithoutLengthDoesNotRetry(t *testing.T) {
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{
