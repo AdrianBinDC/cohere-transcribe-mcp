@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -84,18 +85,19 @@ type MediaOps interface {
 
 type defaultMediaOps struct {
 	bitrateKbps int
+	log         *slog.Logger
 }
 
-func (defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
-	return media.ProbeFile(ctx, path)
+func (o defaultMediaOps) Probe(ctx context.Context, path string) (*media.Probe, error) {
+	return media.ProbeFile(ctx, o.log, path)
 }
 
-func (defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.Span, error) {
-	return media.DetectSilence(ctx, path)
+func (o defaultMediaOps) DetectSilence(ctx context.Context, path string) ([]media.Span, error) {
+	return media.DetectSilence(ctx, o.log, path)
 }
 
 func (o defaultMediaOps) CutAndJoinMP3(ctx context.Context, srcPath string, keeps []media.Span, destPath string) error {
-	return media.CutAndJoinMP3WithBitrate(ctx, srcPath, keeps, destPath, o.bitrateKbps)
+	return media.CutAndJoinMP3WithBitrate(ctx, o.log, srcPath, keeps, destPath, o.bitrateKbps)
 }
 
 // CacheHits reports which cached artifacts were reused on this request.
@@ -159,6 +161,15 @@ type Request struct {
 	Summarizer  Summarizer
 	Media       MediaOps
 	Progress    Progress
+	Log         *slog.Logger
+	RequestID   string
+}
+
+func (req Request) log() *slog.Logger {
+	if req.Log != nil {
+		return req.Log
+	}
+	return slog.Default()
 }
 
 // CacheKey builds the digest cache key from audio content hash and settings that change the result.
@@ -176,6 +187,7 @@ func CacheKey(contentHash, model, language, transcriptMode, summarizerModel stri
 
 // Run executes the digest pipeline with full cache reuse and 30-minute MP3 rebuilds.
 func Run(ctx context.Context, req Request) (*Result, error) {
+	start := time.Now()
 	if req.Summarizer == nil {
 		return nil, fmt.Errorf("digest: missing summarizer")
 	}
@@ -187,7 +199,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 	ops := req.Media
 	if ops == nil {
-		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps}
+		ops = defaultMediaOps{bitrateKbps: req.AudioBitrateKbps, log: req.log()}
 	}
 
 	const digestStages = 5.0
@@ -518,6 +530,16 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		removedDur = 0
 	}
 
+	req.log().Debug("digest timings",
+		"request_id", req.RequestID,
+		"asr_ms", timings.ASRMs,
+		"full_summary_ms", timings.FullSummaryMs,
+		"keep_ranges_ms", timings.KeepRangesMs,
+		"silence_ms", timings.SilenceMs,
+		"audio_cut_ms", timings.AudioCutMs,
+		"abbrev_ms", timings.AbbrevMs,
+		"total_ms", time.Since(start).Milliseconds(),
+	)
 	return &Result{
 		FullSummary:                rec.FullSummary,
 		AbbreviatedSummary:         rec.AbbreviatedSummary,

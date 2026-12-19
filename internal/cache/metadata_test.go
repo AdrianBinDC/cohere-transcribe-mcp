@@ -59,7 +59,7 @@ INSERT INTO word_timestamps (cache_key, words_json, created_at) VALUES ('wk1', '
 	}
 	_ = raw.Close()
 
-	db, err := Open(dbPath, 30*24*time.Hour)
+	db, err := Open(dbPath, 30*24*time.Hour, nil)
 	if err != nil {
 		t.Fatalf("Open legacy db: %v", err)
 	}
@@ -78,7 +78,7 @@ INSERT INTO word_timestamps (cache_key, words_json, created_at) VALUES ('wk1', '
 }
 
 func TestUpsertMetadataMergesWithoutClobbering(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestUpsertMetadataMergesWithoutClobbering(t *testing.T) {
 }
 
 func TestSearchMetadataJoinsCacheStatusAndRespectsTTL(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

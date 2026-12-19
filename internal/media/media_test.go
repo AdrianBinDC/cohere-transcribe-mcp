@@ -1,7 +1,9 @@
 package media
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -146,13 +148,13 @@ func TestSplitSilenceFormats(t *testing.T) {
 				t.Fatalf("generate %s: %v (%s)", tc.name, err, string(out))
 			}
 
-			srcProbe, err := ProbeFile(ctx, src)
+			srcProbe, err := ProbeFile(ctx, nil, src)
 			if err != nil {
 				t.Fatalf("ProbeFile(src): %v", err)
 			}
 
 			outDir := filepath.Join(tmp, "parts")
-			parts, err := SplitSilence(ctx, src, outDir, 5.0)
+			parts, err := SplitSilence(ctx, nil, src, outDir, 5.0)
 			if err != nil {
 				t.Fatalf("SplitSilence: %v", err)
 			}
@@ -163,7 +165,7 @@ func TestSplitSilenceFormats(t *testing.T) {
 			var totalDur float64
 			var firstDur float64
 			for i, p := range parts {
-				pp, err := ProbeFile(ctx, p)
+				pp, err := ProbeFile(ctx, nil, p)
 				if err != nil {
 					t.Fatalf("ProbeFile(part %d): %v", i, err)
 				}
@@ -186,5 +188,29 @@ func TestSplitSilenceFormats(t *testing.T) {
 				t.Fatalf("firstDur=%.3f, expected cut near 4.0s silence gap rather than 5.0s", firstDur)
 			}
 		})
+	}
+}
+
+func TestProbeFileLogsWithoutPath(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not available")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "SECRET-MARKER-src.wav")
+	args := []string{"-hide_banner", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-ar", "24000", "-ac", "1", src}
+	if out, err := exec.CommandContext(context.Background(), "ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg fixture: %v: %s", err, out)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if _, err := ProbeFile(context.Background(), log, src); err != nil {
+		t.Fatalf("ProbeFile: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `"msg":"media op"`) || !strings.Contains(out, `"cmd":"ffprobe"`) || !strings.Contains(out, `"duration_ms"`) {
+		t.Fatalf("expected media op debug record, got %s", out)
+	}
+	if strings.Contains(out, dir) || strings.Contains(out, "SECRET-MARKER") {
+		t.Fatalf("log leaked path: %s", out)
 	}
 }

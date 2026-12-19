@@ -3,12 +3,14 @@ package transcribe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/cohere"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/config"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
@@ -111,12 +114,14 @@ func New(cfg config.Config, log *slog.Logger, store Store) *Service {
 		client: &cohere.Client{
 			BaseURL:    cfg.BaseURL,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
+			Log:        log,
 		},
 		summarizer: &summarizer.Client{
 			BaseURL:    cfg.SummarizerBaseURL,
 			Model:      cfg.SummarizerModel,
 			APIKey:     cfg.SummarizerAPIKey,
 			HTTPClient: &http.Client{Timeout: cfg.HTTPTimeout},
+			Log:        log,
 		},
 		audioStore: digest.NewAudioStore(cfg.DigestAudioDir, cfg.DigestAudioTTL()),
 		store:      store,
@@ -140,17 +145,21 @@ type fileWords struct {
 }
 
 func (f fileWords) Words(ctx context.Context, path, model, language, transcriptMode string) ([]captions.Word, error) {
-	return f.svc.wordsForFile(ctx, path, model, language, transcriptMode, nil)
+	words, _, err := f.svc.wordsForFile(ctx, path, model, language, transcriptMode, nil, "")
+	return words, err
 }
 
 func (f fileWords) TranscribeVerbose(ctx context.Context, path, model, language, transcriptMode string) (*digest.TranscriptData, error) {
-	return f.svc.verboseForFile(ctx, path, model, language, transcriptMode, nil)
+	res, _, err := f.svc.verboseForFile(ctx, path, model, language, transcriptMode, nil, "")
+	return res, err
 }
 
 type lazyWordSource struct {
 	svc        *Service
 	prep       *preparedSource
 	onProgress Progress
+	requestID  string
+	stats      *queueStats
 }
 
 func (l lazyWordSource) Words(ctx context.Context, _, model, language, transcriptMode string) ([]captions.Word, error) {
@@ -158,7 +167,58 @@ func (l lazyWordSource) Words(ctx context.Context, _, model, language, transcrip
 	if err != nil {
 		return nil, err
 	}
-	return l.svc.wordsForFile(ctx, path, model, language, transcriptMode, l.onProgress)
+	words, qs, err := l.svc.wordsForFile(ctx, path, model, language, transcriptMode, l.onProgress, l.requestID)
+	if l.stats != nil {
+		*l.stats = qs
+	}
+	return words, err
+}
+
+func errKind(err error) string {
+	switch {
+	case errors.Is(err, ErrMetadataNotFound):
+		return "metadata_not_found"
+	case errors.Is(err, ErrContentChanged):
+		return "content_changed"
+	case errors.Is(err, ErrMetadataDisabled):
+		return "metadata_disabled"
+	default:
+		return logging.ErrKind(err)
+	}
+}
+
+type queueStats struct {
+	totalMs int64
+	maxMs   int64
+}
+
+func aggregateQueues(qs []int64) queueStats {
+	var out queueStats
+	for _, q := range qs {
+		out.totalMs += q
+		if q > out.maxMs {
+			out.maxMs = q
+		}
+	}
+	return out
+}
+
+func (s *Service) acquireSem(ctx context.Context, requestID string, chunk int) (int64, func(), error) {
+	start := time.Now()
+	select {
+	case s.sem <- struct{}{}:
+		queueMs := time.Since(start).Milliseconds()
+		if queueMs >= logging.SlowLeafWarnMs {
+			args := []any{"chunk", chunk, "queue_ms", queueMs}
+			if requestID != "" {
+				args = append([]any{"request_id", requestID}, args...)
+			}
+			s.log.Debug("semaphore wait", args...)
+		}
+		return queueMs, func() { <-s.sem }, nil
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	}
 }
 
 type transcriptCacheAdapter struct {
@@ -195,16 +255,16 @@ func (a transcriptCacheAdapter) PutTranscript(ctx context.Context, key, text str
 	})
 }
 
-func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress) ([]captions.Word, error) {
-	res, err := s.verboseForFile(ctx, path, model, language, transcriptMode, onProgress)
+func (s *Service) wordsForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress, requestID string) ([]captions.Word, queueStats, error) {
+	res, qs, err := s.verboseForFile(ctx, path, model, language, transcriptMode, onProgress, requestID)
 	if err != nil {
-		return nil, err
+		return nil, qs, err
 	}
-	return res.Words, nil
+	return res.Words, qs, nil
 }
 
-func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress) (*digest.TranscriptData, error) {
-	probe, err := media.ProbeFile(ctx, path)
+func (s *Service) verboseForFile(ctx context.Context, path, model, language, transcriptMode string, onProgress Progress, requestID string) (*digest.TranscriptData, queueStats, error) {
+	probe, err := media.ProbeFile(ctx, s.log, path)
 	if err != nil {
 		probe = &media.Probe{}
 	}
@@ -214,13 +274,13 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 		reportProgress(onProgress, 0, 0, "splitting long audio")
 		dir, err := os.MkdirTemp("", "ctm-caption-split-*")
 		if err != nil {
-			return nil, fmt.Errorf("split: %w", err)
+			return nil, queueStats{}, fmt.Errorf("split: %w", err)
 		}
 		cleanup = dir
-		parts, err := media.SplitSilence(ctx, path, dir, s.cfg.MaxDurationS)
+		parts, err := media.SplitSilence(ctx, s.log, path, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			_ = os.RemoveAll(dir)
-			return nil, err
+			return nil, queueStats{}, err
 		}
 		files = parts
 	}
@@ -228,10 +288,12 @@ func (s *Service) verboseForFile(ctx context.Context, path, model, language, tra
 		defer func() { _ = os.RemoveAll(cleanup) }()
 	}
 	reportProgress(onProgress, 0, float64(len(files)), fmt.Sprintf("transcribing %d chunk(s)", len(files)))
-	return s.verboseFiles(ctx, files, model, language, transcriptMode, probe, onProgress)
+	return s.verboseFiles(ctx, files, model, language, transcriptMode, probe, onProgress, requestID)
 }
 
-func (s *Service) verboseFiles(ctx context.Context, files []string, model, language, transcriptMode string, probe *media.Probe, onProgress Progress) (*digest.TranscriptData, error) {
+func (s *Service) verboseFiles(ctx context.Context, files []string, model, language, transcriptMode string, probe *media.Probe, onProgress Progress, requestID string) (*digest.TranscriptData, queueStats, error) {
+	var queueMu sync.Mutex
+	var queueMs []int64
 	chunks := make([][]captions.Word, len(files))
 	durations := make([]float64, len(files))
 	texts := make([]string, len(files))
@@ -246,12 +308,14 @@ func (s *Service) verboseFiles(ctx context.Context, files []string, model, langu
 		i, f := i, f
 		g.Go(func() error {
 			res, err := func() (*cohere.VerboseResult, error) {
-				select {
-				case s.sem <- struct{}{}:
-					defer func() { <-s.sem }()
-				case <-gctx.Done():
-					return nil, gctx.Err()
+				qms, release, aerr := s.acquireSem(gctx, requestID, i)
+				if aerr != nil {
+					return nil, aerr
 				}
+				defer release()
+				queueMu.Lock()
+				queueMs = append(queueMs, qms)
+				queueMu.Unlock()
 				s.inflight.Add(1)
 				defer s.inflight.Add(-1)
 
@@ -271,7 +335,7 @@ func (s *Service) verboseFiles(ctx context.Context, files []string, model, langu
 			langs[i] = res.Language
 
 			dur := res.Duration
-			if part, err := media.ProbeFile(gctx, f); err == nil && part.DurationS > 0 {
+			if part, err := media.ProbeFile(gctx, s.log, f); err == nil && part.DurationS > 0 {
 				dur = part.DurationS
 			}
 			durations[i] = dur
@@ -282,7 +346,7 @@ func (s *Service) verboseFiles(ctx context.Context, files []string, model, langu
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, aggregateQueues(queueMs), err
 	}
 
 	nonEmptyTexts := make([]string, 0, len(files))
@@ -311,7 +375,7 @@ func (s *Service) verboseFiles(ctx context.Context, files []string, model, langu
 		DurationSeconds: totalDur,
 		Language:        lang,
 		Words:           words,
-	}, nil
+	}, aggregateQueues(queueMs), nil
 }
 
 // Digest builds a full summary, abbreviated summary, and short-lived (30m) MP3.
@@ -372,9 +436,11 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 		Summarizer:           s.summarizer,
 		Media:                s.mediaOps,
 		Progress:             digest.Progress(req.OnProgress),
+		Log:                  s.log,
+		RequestID:            requestID,
 	})
 	if err != nil {
-		s.log.Error("digest", "request_id", requestID, "err", err)
+		s.log.Error("digest", "request_id", requestID, "stage", "run", "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "err", err)
 		return nil, err
 	}
 	if out.OriginalDurationSeconds > 0 && prep.HasResolved() {
@@ -388,7 +454,7 @@ func (s *Service) Digest(ctx context.Context, req DigestRequest) (*digest.Result
 	}
 	s.log.Info("digest done",
 		"request_id", requestID,
-		"content_hash", shortHash(contentHash),
+		"content_hash", logging.ShortHash(contentHash),
 		"source_kind", sourceKind,
 		"host", host,
 		"orig_duration_s", out.OriginalDurationSeconds,
@@ -426,12 +492,14 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		"model", model,
 	)
 	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
+	dlStart := time.Now()
 	prep, err := s.prepareSource(ctx, "clip", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("clip", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
 	defer prep.Cleanup()
+	downloadMS := time.Since(dlStart).Milliseconds()
 
 	contentHash := prep.contentHash
 	transcriptKey := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
@@ -483,7 +551,7 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		Progress:             clip.Progress(req.OnProgress),
 	})
 	if err != nil {
-		s.log.Error("clip", "request_id", requestID, "err", err)
+		s.log.Error("clip", "request_id", requestID, "stage", "run", "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "err", err)
 		return nil, err
 	}
 	if out.OriginalDurationSeconds > 0 && prep.meta.DurationSeconds == 0 && prep.HasResolved() {
@@ -498,6 +566,8 @@ func (s *Service) Clip(ctx context.Context, req ClipRequest) (*clip.Result, erro
 		"end_seconds", out.EndSeconds,
 		"duration_s", out.DurationSeconds,
 		"verified", out.Verified,
+		"download_ms", downloadMS,
+		"words_cache_hit", out.CacheHits.Words,
 		"clip_cache_hit", out.CacheHits.Clip,
 		"audio_cache_hit", out.CacheHits.Audio,
 		"total_ms", time.Since(start).Milliseconds(),
@@ -544,16 +614,19 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 		"model", model,
 	)
 	reportProgress(req.OnProgress, 0, 0, "resolving audio source")
+	dlStart := time.Now()
 	prep, err := s.prepareSource(ctx, "captions", req.Source, req.ContentHash, req.Podcast, req.Episode, requestID)
 	if err != nil {
 		s.log.Error("captions", "request_id", requestID, "stage", "resolve", "err", err)
 		return nil, err
 	}
 	defer prep.Cleanup()
+	downloadMS := time.Since(dlStart).Milliseconds()
 
 	contentHash := prep.contentHash
 	key := CacheKey(contentHash, model, req.Language, req.TranscriptMode)
 
+	var captionQueue queueStats
 	out, err := captions.Export(ctx, captions.ExportRequest{
 		Path:           prep.ImmediatePath(),
 		ContentHash:    contentHash,
@@ -562,17 +635,21 @@ func (s *Service) Captions(ctx context.Context, req Request) (*captions.ExportRe
 		Language:       req.Language,
 		TranscriptMode: req.TranscriptMode,
 		Cache:          s.wordCacheFor(contentHash),
-		From:           lazyWordSource{svc: s, prep: prep, onProgress: req.OnProgress},
+		From:           lazyWordSource{svc: s, prep: prep, onProgress: req.OnProgress, requestID: requestID, stats: &captionQueue},
 		Progress:       captions.Progress(req.OnProgress),
 	})
 	if err != nil {
-		s.log.Error("captions", "request_id", requestID, "err", err)
+		s.log.Error("captions", "request_id", requestID, "stage", "run", "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "err", err)
 		return nil, err
 	}
 	s.log.Info("captions done",
 		"request_id", requestID,
-		"content_hash", shortHash(contentHash),
+		"content_hash", logging.ShortHash(contentHash),
 		"cache_hit", out.CacheHit,
+		"download_ms", downloadMS,
+		"cue_count", out.CueCount,
+		"queue_ms", captionQueue.totalMs,
+		"queue_max_ms", captionQueue.maxMs,
 		"total_ms", time.Since(start).Milliseconds(),
 	)
 	return out, nil
@@ -611,7 +688,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	if s.store != nil && contentHash != "" {
 		ent, ok, gerr := s.store.Get(ctx, cacheKey)
 		if gerr != nil {
-			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_get", "err", gerr)
+			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_get", "error_kind", errKind(gerr), "duration_ms", time.Since(start).Milliseconds(), "err", gerr)
 		} else if ok {
 			res := &Result{
 				Text:            ent.Text,
@@ -657,7 +734,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	_, _, byteCount := prep.SourceInfo()
 
 	probeStart := time.Now()
-	probe, err := media.ProbeFile(ctx, audioPath)
+	probe, err := media.ProbeFile(ctx, s.log, audioPath)
 	probeMS := time.Since(probeStart).Milliseconds()
 	if err != nil {
 		s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
@@ -674,7 +751,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			return nil, fmt.Errorf("split: %w", err)
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		parts, err := media.SplitSilence(ctx, audioPath, dir, s.cfg.MaxDurationS)
+		parts, err := media.SplitSilence(ctx, s.log, audioPath, dir, s.cfg.MaxDurationS)
 		if err != nil {
 			s.log.Error("transcribe", "request_id", requestID, "stage", "split", "err", err)
 			return nil, err
@@ -684,7 +761,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 
 	upStart := time.Now()
 	reportProgress(req.OnProgress, 0, float64(len(files)), fmt.Sprintf("transcribing %d chunk(s)", len(files)))
-	outs, err := s.transcribeFiles(ctx, files, req, model, requestID)
+	outs, qstats, err := s.transcribeFiles(ctx, files, req, model, requestID)
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +802,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 			Model:           model,
 			Chunks:          len(files),
 		}); perr != nil {
-			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_put", "err", perr)
+			s.log.Warn("transcribe", "request_id", requestID, "stage", "cache_put", "error_kind", errKind(perr), "duration_ms", time.Since(start).Milliseconds(), "err", perr)
 		}
 	}
 	if contentHash != "" && prep.HasResolved() {
@@ -747,26 +824,32 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		"chars", len(text),
 		"chunks", len(files),
 		"cache_hit", false,
+		"queue_ms", qstats.totalMs,
+		"queue_max_ms", qstats.maxMs,
 		"in_flight", s.inflight.Load(),
 	)
 	return res, nil
 }
 
-func (s *Service) transcribeFiles(ctx context.Context, files []string, req Request, model, requestID string) ([]chunkOut, error) {
+func (s *Service) transcribeFiles(ctx context.Context, files []string, req Request, model, requestID string) ([]chunkOut, queueStats, error) {
 	outs := make([]chunkOut, len(files))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.cfg.MaxInFlight)
 	var completed atomic.Int32
+	var queueMu sync.Mutex
+	var queueMs []int64
 	total := float64(len(files))
 	for i, f := range files {
 		i, f := i, f
 		g.Go(func() error {
-			select {
-			case s.sem <- struct{}{}:
-				defer func() { <-s.sem }()
-			case <-gctx.Done():
-				return gctx.Err()
+			qms, release, aerr := s.acquireSem(gctx, requestID, i)
+			if aerr != nil {
+				return aerr
 			}
+			defer release()
+			queueMu.Lock()
+			queueMs = append(queueMs, qms)
+			queueMu.Unlock()
 			s.inflight.Add(1)
 			defer s.inflight.Add(-1)
 
@@ -792,9 +875,9 @@ func (s *Service) transcribeFiles(ctx context.Context, files []string, req Reque
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, aggregateQueues(queueMs), err
 	}
-	return outs, nil
+	return outs, aggregateQueues(queueMs), nil
 }
 
 func reportProgress(fn Progress, done, total float64, message string) {

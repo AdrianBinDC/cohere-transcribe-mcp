@@ -10,7 +10,7 @@ import (
 )
 
 func TestDigestCacheRoundTripAndExpiry(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,10 @@
 package digest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -694,5 +696,45 @@ func TestRunCancelsSilenceOnSummaryError(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for silence goroutine cancellation")
+	}
+}
+
+func TestRunLogsDigestTimings(t *testing.T) {
+	var buf bytes.Buffer
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := Request{
+		Path:          srcPath,
+		ContentHash:   "hash-timings",
+		TranscriptKey: "tkey-timings",
+		Model:         "cohere-nano",
+		Transcripts:   &memTranscripts{},
+		Words:         &memWords{},
+		Digests:       &memDigests{},
+		Audio:         NewAudioStore(filepath.Join(t.TempDir(), "digest-audio"), 30*time.Minute),
+		ASR: &fakeASR{data: &TranscriptData{
+			Text: "Welcome back. Battery costs fell again.", DurationSeconds: 10, Language: "en", Words: sampleWords(),
+		}},
+		Summarizer: &fakeSummarizer{
+			model: "local-llm", fullText: "Full.", abbrevText: "Short.",
+			selections: []summarizer.KeepSelection{{First: 0, Last: 0, HasIndices: true}, {First: 2, Last: 2, HasIndices: true}},
+		},
+		Media:     &fakeMedia{origDuration: 10, cutDuration: 3},
+		Log:       slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		RequestID: "req-timings",
+	}
+	if _, err := Run(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{`"msg":"digest timings"`, `"level":"DEBUG"`, `"request_id":"req-timings"`, `"asr_ms"`, `"total_ms"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
+		}
+	}
+	if strings.Contains(out, "Welcome back") || strings.Contains(out, "Full.") {
+		t.Fatalf("digest timings leaked content: %s", out)
 	}
 }

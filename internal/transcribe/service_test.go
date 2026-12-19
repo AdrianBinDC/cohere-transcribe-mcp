@@ -131,7 +131,7 @@ func TestTranscribeFilesParallel(t *testing.T) {
 	var progressMsgs []string
 	var progressMu sync.Mutex
 	start := time.Now()
-	outs, err := svc.transcribeFiles(context.Background(), files, Request{
+	outs, _, err := svc.transcribeFiles(context.Background(), files, Request{
 		OnProgress: func(done, total float64, message string) {
 			progressMu.Lock()
 			progressMsgs = append(progressMsgs, message)
@@ -625,7 +625,7 @@ func TestVerboseFilesParallel(t *testing.T) {
 	var progressMsgs []string
 	var progressMu sync.Mutex
 	start := time.Now()
-	res, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, func(done, total float64, message string) {
+	res, _, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, func(done, total float64, message string) {
 		progressMu.Lock()
 		progressMsgs = append(progressMsgs, message)
 		progressMu.Unlock()
@@ -635,7 +635,7 @@ func TestVerboseFilesParallel(t *testing.T) {
 		if done < 1 || done > 4 {
 			t.Errorf("progress done=%v out of range", done)
 		}
-	})
+	}, "")
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -713,7 +713,7 @@ func TestVerboseFilesEnforcesSemaphore(t *testing.T) {
 	svc := New(cfg, slog.Default(), nil)
 	svc.client.HTTPClient = srv.Client()
 
-	if _, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil); err != nil {
+	if _, _, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if peak.Load() > 2 || peak.Load() < 1 {
@@ -736,7 +736,7 @@ func TestVerboseFilesEnforcesSemaphore(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := svc1.verboseFiles(context.Background(), files[:1], "cohere-nano", "", "", nil, nil)
+		_, _, err := svc1.verboseFiles(context.Background(), files[:1], "cohere-nano", "", "", nil, nil, "")
 		done <- err
 	}()
 
@@ -792,7 +792,7 @@ func TestVerboseFilesCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, err := svc.verboseFiles(ctx, files, "cohere-nano", "", "", nil, nil)
+			_, _, err := svc.verboseFiles(ctx, files, "cohere-nano", "", "", nil, nil, "")
 			done <- err
 		}()
 
@@ -849,7 +849,7 @@ func TestVerboseFilesCancel(t *testing.T) {
 		svc.client.HTTPClient = srv.Client()
 
 		start := time.Now()
-		_, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil)
+		_, _, err := svc.verboseFiles(context.Background(), files, "cohere-nano", "", "", nil, nil, "")
 		if err == nil {
 			t.Fatal("expected error when chunk fails")
 		}
@@ -1292,6 +1292,47 @@ func TestClipEmitsProgressOnColdQuery(t *testing.T) {
 	for i := range want {
 		if msgs[i] != want[i] {
 			t.Fatalf("msg[%d]=%q want=%q", i, msgs[i], want[i])
+		}
+	}
+}
+
+func TestAcquireSemQueueAndErrKind(t *testing.T) {
+	svc := New(config.Config{Model: "cohere-nano", MaxInFlight: 1, HTTPTimeout: time.Minute}, slog.Default(), nil)
+	svc.sem <- struct{}{}
+	type res struct {
+		ms      int64
+		release func()
+		err     error
+	}
+	done := make(chan res, 1)
+	go func() {
+		ms, rel, err := svc.acquireSem(context.Background(), "req-1", 0)
+		done <- res{ms, rel, err}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	<-svc.sem
+	r := <-done
+	if r.err != nil || r.ms <= 0 || r.release == nil {
+		t.Fatalf("acquire: %+v", r)
+	}
+	r.release()
+	if _, rel, err := svc.acquireSem(context.Background(), "", 1); err != nil || rel == nil {
+		t.Fatalf("second acquire: %v", err)
+	} else {
+		rel()
+	}
+	if got := aggregateQueues([]int64{5, 10, 0}); got != (queueStats{totalMs: 15, maxMs: 10}) {
+		t.Fatalf("aggregate=%+v", got)
+	}
+	cases := map[error]string{
+		ErrMetadataNotFound: "metadata_not_found",
+		ErrContentChanged:   "content_changed",
+		ErrMetadataDisabled: "metadata_disabled",
+		context.Canceled:    "canceled",
+	}
+	for err, want := range cases {
+		if got := errKind(err); got != want {
+			t.Fatalf("errKind(%v)=%q want %q", err, got, want)
 		}
 	}
 }

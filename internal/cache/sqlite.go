@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/digest"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 
 	// Register the pure-Go SQLite driver with database/sql (no CGO).
@@ -24,10 +26,41 @@ import (
 type DB struct {
 	sql *sql.DB
 	ttl time.Duration // 0 = no expiry
+	log *slog.Logger
+}
+
+func (db *DB) logger() *slog.Logger {
+	if db == nil || db.log == nil {
+		return slog.Default()
+	}
+	return db.log
+}
+
+func (db *DB) debugCacheOp(table, op string, start time.Time, hit *bool) {
+	args := []any{"table", table, "op", op, "duration_ms", time.Since(start).Milliseconds()}
+	if hit != nil {
+		args = append(args, "hit", *hit)
+	}
+	db.logger().Debug("cache op", args...)
+}
+
+func (db *DB) warnCacheOp(table, op string, start time.Time, err error) {
+	db.logger().Warn("cache op", "table", table, "op", op, "duration_ms", time.Since(start).Milliseconds(), "error_kind", logging.ErrKind(err))
+}
+
+func logPurgeCounts(log *slog.Logger, level slog.Level, counts map[string]int64, start time.Time) {
+	get := func(k string) int64 { return counts[k] }
+	log.Log(context.Background(), level, "cache purge",
+		"purged_transcripts", get("transcripts"),
+		"purged_word_timestamps", get("word_timestamps"),
+		"purged_digests", get("digests"),
+		"purged_clips", get("clips"),
+		"purged_audio_metadata", get("audio_metadata"),
+		"duration_ms", time.Since(start).Milliseconds())
 }
 
 // Open creates or opens a WAL SQLite database at path.
-func Open(path string, ttl time.Duration) (*DB, error) {
+func Open(path string, ttl time.Duration, log *slog.Logger) (*DB, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, fmt.Errorf("cache: path is empty")
@@ -120,10 +153,15 @@ CREATE INDEX IF NOT EXISTS idx_audio_metadata_episode_slug ON audio_metadata(epi
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("cache: migrate: %w", err)
 	}
-	db := &DB{sql: sqlDB, ttl: ttl}
-	if err := db.PurgeExpired(context.Background()); err != nil {
+	db := &DB{sql: sqlDB, ttl: ttl, log: log}
+	purgeStart := time.Now()
+	counts, err := db.purgeExpired(context.Background())
+	if err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("cache: purge: %w", err)
+	}
+	if ttl > 0 {
+		logPurgeCounts(db.logger(), slog.LevelInfo, counts, purgeStart)
 	}
 	return db, nil
 }
@@ -179,35 +217,59 @@ func (db *DB) Close() error {
 
 // PurgeExpired deletes rows older than the configured TTL. No-op when TTL is 0.
 func (db *DB) PurgeExpired(ctx context.Context) error {
+	start := time.Now()
+	counts, err := db.purgeExpired(ctx)
+	if err != nil {
+		db.logger().Warn("cache purge", "duration_ms", time.Since(start).Milliseconds(), "error_kind", logging.ErrKind(err))
+		return err
+	}
+	logPurgeCounts(db.logger(), slog.LevelDebug, counts, start)
+	return nil
+}
+
+func (db *DB) purgeExpired(ctx context.Context) (map[string]int64, error) {
 	if db.ttl <= 0 {
-		return nil
+		return map[string]int64{}, nil
 	}
 	cutoff := time.Now().Add(-db.ttl).Unix()
-	_, err := db.sql.ExecContext(ctx, `DELETE FROM transcripts WHERE created_at < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("cache: purge: %w", err)
+	counts := map[string]int64{}
+	queries := []struct {
+		table string
+		query string
+	}{
+		{"transcripts", `DELETE FROM transcripts WHERE created_at < ?`},
+		{"word_timestamps", `DELETE FROM word_timestamps WHERE created_at < ?`},
+		{"digests", `DELETE FROM digests WHERE created_at < ?`},
+		{"clips", `DELETE FROM clips WHERE created_at < ?`},
+		{"audio_metadata", `DELETE FROM audio_metadata WHERE updated_at < ?`},
 	}
-	_, err = db.sql.ExecContext(ctx, `DELETE FROM word_timestamps WHERE created_at < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("cache: purge words: %w", err)
+	for _, q := range queries {
+		res, err := db.sql.ExecContext(ctx, q.query, cutoff)
+		if err != nil {
+			return nil, fmt.Errorf("cache: purge %s: %w", q.table, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("cache: purge %s rows affected: %w", q.table, err)
+		}
+		counts[q.table] = n
 	}
-	_, err = db.sql.ExecContext(ctx, `DELETE FROM digests WHERE created_at < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("cache: purge digests: %w", err)
-	}
-	_, err = db.sql.ExecContext(ctx, `DELETE FROM clips WHERE created_at < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("cache: purge clips: %w", err)
-	}
-	_, err = db.sql.ExecContext(ctx, `DELETE FROM audio_metadata WHERE updated_at < ?`, cutoff)
-	if err != nil {
-		return fmt.Errorf("cache: purge metadata: %w", err)
-	}
-	return nil
+	return counts, nil
 }
 
 // GetClip returns a cached clip record when present and fresh.
 func (db *DB) GetClip(ctx context.Context, key string) (clip.Record, bool, error) {
+	start := time.Now()
+	rec, ok, err := db.getClipImpl(ctx, key)
+	if err != nil {
+		db.warnCacheOp("clips", "get", start, err)
+	} else {
+		db.debugCacheOp("clips", "get", start, &ok)
+	}
+	return rec, ok, err
+}
+
+func (db *DB) getClipImpl(ctx context.Context, key string) (clip.Record, bool, error) {
 	var rec clip.Record
 	var verified int
 	var createdAt int64
@@ -238,6 +300,17 @@ func (db *DB) PutClip(ctx context.Context, key string, rec clip.Record) error {
 
 // PutClipWithHash stores clip boundaries and links the row to contentHash.
 func (db *DB) PutClipWithHash(ctx context.Context, key, contentHash string, rec clip.Record) error {
+	start := time.Now()
+	err := db.putClipWithHashImpl(ctx, key, contentHash, rec)
+	if err != nil {
+		db.warnCacheOp("clips", "put", start, err)
+	} else {
+		db.debugCacheOp("clips", "put", start, nil)
+	}
+	return err
+}
+
+func (db *DB) putClipWithHashImpl(ctx context.Context, key, contentHash string, rec clip.Record) error {
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: put clip: empty key")
 	}
@@ -266,6 +339,17 @@ ON CONFLICT(cache_key) DO UPDATE SET
 
 // GetDigest returns cached digest JSON fields when present and fresh.
 func (db *DB) GetDigest(ctx context.Context, key string) (digest.Record, bool, error) {
+	start := time.Now()
+	rec, ok, err := db.getDigestImpl(ctx, key)
+	if err != nil {
+		db.warnCacheOp("digests", "get", start, err)
+	} else {
+		db.debugCacheOp("digests", "get", start, &ok)
+	}
+	return rec, ok, err
+}
+
+func (db *DB) getDigestImpl(ctx context.Context, key string) (digest.Record, bool, error) {
 	var rec digest.Record
 	var rangesRaw string
 	var createdAt int64
@@ -300,6 +384,17 @@ func (db *DB) PutDigest(ctx context.Context, key string, rec digest.Record) erro
 
 // PutDigestWithHash stores digest summaries and links the row to contentHash.
 func (db *DB) PutDigestWithHash(ctx context.Context, key, contentHash string, rec digest.Record) error {
+	start := time.Now()
+	err := db.putDigestWithHashImpl(ctx, key, contentHash, rec)
+	if err != nil {
+		db.warnCacheOp("digests", "put", start, err)
+	} else {
+		db.debugCacheOp("digests", "put", start, nil)
+	}
+	return err
+}
+
+func (db *DB) putDigestWithHashImpl(ctx context.Context, key, contentHash string, rec digest.Record) error {
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: put digest: empty key")
 	}
@@ -326,6 +421,17 @@ ON CONFLICT(cache_key) DO UPDATE SET
 
 // GetWords returns cached word timestamps when present and fresh.
 func (db *DB) GetWords(ctx context.Context, key string) ([]captions.Word, bool, error) {
+	start := time.Now()
+	words, ok, err := db.getWordsImpl(ctx, key)
+	if err != nil {
+		db.warnCacheOp("word_timestamps", "get", start, err)
+	} else {
+		db.debugCacheOp("word_timestamps", "get", start, &ok)
+	}
+	return words, ok, err
+}
+
+func (db *DB) getWordsImpl(ctx context.Context, key string) ([]captions.Word, bool, error) {
 	var raw string
 	var createdAt int64
 	err := db.sql.QueryRowContext(ctx, `SELECT words_json, created_at FROM word_timestamps WHERE cache_key = ?`, key).Scan(&raw, &createdAt)
@@ -356,6 +462,17 @@ func (db *DB) PutWords(ctx context.Context, key string, words []captions.Word) e
 
 // PutWordsWithHash stores word timestamps and links the row to contentHash.
 func (db *DB) PutWordsWithHash(ctx context.Context, key, contentHash string, words []captions.Word) error {
+	start := time.Now()
+	err := db.putWordsWithHashImpl(ctx, key, contentHash, words)
+	if err != nil {
+		db.warnCacheOp("word_timestamps", "put", start, err)
+	} else {
+		db.debugCacheOp("word_timestamps", "put", start, nil)
+	}
+	return err
+}
+
+func (db *DB) putWordsWithHashImpl(ctx context.Context, key, contentHash string, words []captions.Word) error {
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: put words: empty key")
 	}
@@ -380,6 +497,17 @@ ON CONFLICT(cache_key) DO UPDATE SET
 
 // Get implements transcribe.Store.
 func (db *DB) Get(ctx context.Context, key string) (transcribe.Entry, bool, error) {
+	start := time.Now()
+	e, ok, err := db.getImpl(ctx, key)
+	if err != nil {
+		db.warnCacheOp("transcripts", "get", start, err)
+	} else {
+		db.debugCacheOp("transcripts", "get", start, &ok)
+	}
+	return e, ok, err
+}
+
+func (db *DB) getImpl(ctx context.Context, key string) (transcribe.Entry, bool, error) {
 	var e transcribe.Entry
 	var createdAt int64
 	err := db.sql.QueryRowContext(ctx, `
@@ -406,6 +534,17 @@ FROM transcripts WHERE cache_key = ?`, key).Scan(
 
 // Put implements transcribe.Store.
 func (db *DB) Put(ctx context.Context, e transcribe.Entry) error {
+	start := time.Now()
+	err := db.putImpl(ctx, e)
+	if err != nil {
+		db.warnCacheOp("transcripts", "put", start, err)
+	} else {
+		db.debugCacheOp("transcripts", "put", start, nil)
+	}
+	return err
+}
+
+func (db *DB) putImpl(ctx context.Context, e transcribe.Entry) error {
 	if strings.TrimSpace(e.Key) == "" {
 		return fmt.Errorf("cache: put: empty key")
 	}

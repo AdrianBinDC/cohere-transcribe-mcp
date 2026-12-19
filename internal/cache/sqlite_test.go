@@ -1,8 +1,11 @@
 package cache
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +13,7 @@ import (
 )
 
 func TestPutGetRoundTrip(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +43,7 @@ func TestPutGetRoundTrip(t *testing.T) {
 
 func TestExpiredIsMissAndDeleted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.db")
-	db, err := Open(path, time.Hour)
+	db, err := Open(path, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +74,7 @@ func TestExpiredIsMissAndDeleted(t *testing.T) {
 }
 
 func TestEmptyTextIsMiss(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 0)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,5 +86,38 @@ func TestEmptyTextIsMiss(t *testing.T) {
 	_, ok, err := db.Get(context.Background(), "e")
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCacheOpsLogTimingAndPurgeOnOpen(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if !strings.Contains(buf.String(), `"msg":"cache purge"`) || !strings.Contains(buf.String(), `"level":"INFO"`) {
+		t.Fatalf("expected Info cache purge on open, got %s", buf.String())
+	}
+	buf.Reset()
+	if err := db.Put(context.Background(), transcribe.Entry{Key: "k1", Text: "hello", ContentHash: "abc", DurationSeconds: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := db.Get(context.Background(), "k1"); err != nil || !ok {
+		t.Fatalf("get ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := db.Get(context.Background(), "missing"); err != nil || ok {
+		t.Fatalf("miss ok=%v err=%v", ok, err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `"msg":"cache op"`) || !strings.Contains(out, `"table":"transcripts"`) || !strings.Contains(out, `"duration_ms"`) {
+		t.Fatalf("expected cache op records, got %s", out)
+	}
+	if !strings.Contains(out, `"hit":true`) || !strings.Contains(out, `"hit":false`) {
+		t.Fatalf("expected hit true/false records, got %s", out)
+	}
+	if strings.Contains(out, "hello") {
+		t.Fatalf("log leaked payload: %s", out)
 	}
 }

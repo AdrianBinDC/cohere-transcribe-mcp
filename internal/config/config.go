@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,6 +36,8 @@ type Config struct {
 	// Default false so long tools can emit progress and cancel on disconnect.
 	JSONResponse     bool
 	AllowPrivateURLs bool
+	LogLevel         slog.Level
+	LogFormat        string
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -70,6 +73,16 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.DigestAudioBitrateKbps = bitrateKbps
+	logLevel, err := parseLogLevel(os.Getenv("MCP_LOG_LEVEL"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.LogLevel = logLevel
+	logFormat, err := parseLogFormat(os.Getenv("MCP_LOG_FORMAT"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.LogFormat = logFormat
 	if cfg.CacheDB == "" {
 		cfg.CacheDB = defaultCacheDB()
 	}
@@ -92,6 +105,36 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COHERE_BASE_URL must not be empty")
 	}
 	return cfg, nil
+}
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("MCP_LOG_LEVEL: invalid value %q (want debug|info|warn|error)", raw)
+	}
+}
+
+func parseLogFormat(raw string) (string, error) {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "":
+		return "json", nil
+	case "json":
+		return "json", nil
+	case "text":
+		return "text", nil
+	default:
+		return "", fmt.Errorf("MCP_LOG_FORMAT: invalid value %q (want json|text)", raw)
+	}
 }
 
 func parseAudioBitrateKbps(raw string, def int) (int, error) {

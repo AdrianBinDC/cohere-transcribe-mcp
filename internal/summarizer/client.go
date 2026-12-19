@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 )
 
 // Client calls /v1/chat/completions with thinking disabled.
@@ -18,7 +21,26 @@ type Client struct {
 	Model      string
 	APIKey     string
 	HTTPClient *http.Client
+	Log        *slog.Logger
 }
+
+func (c *Client) logger() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
+
+type unreachableError struct {
+	prefix string
+	err    error
+}
+
+func (e *unreachableError) Error() string {
+	return e.prefix + " " + logging.ErrKind(e.err)
+}
+
+func (e *unreachableError) Unwrap() error { return e.err }
 
 // Message is one chat-completions message.
 type Message struct {
@@ -63,14 +85,18 @@ func (c *Client) ResolveModel(ctx context.Context, override string) (string, err
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
+	doStart := time.Now()
 	resp, err := c.httpClient().Do(req)
+	doMs := time.Since(doStart).Milliseconds()
 	if err != nil {
-		return "", fmt.Errorf("summarizer: models unreachable at %s (set MCP_SUMMARIZER_MODEL): %w", endpoint, err)
+		c.logger().Warn("summarizer models", "duration_ms", doMs, "error_kind", logging.ErrKind(err))
+		return "", &unreachableError{prefix: "summarizer: models unreachable:", err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("summarizer: models %d from %s (body=%s)", resp.StatusCode, endpoint, truncate(string(raw), 200))
+		c.logger().Warn("summarizer models", "status", resp.StatusCode, "body_bytes", len(raw), "duration_ms", doMs, "error_kind", "upstream_status")
+		return "", fmt.Errorf("summarizer: models status %d (body_bytes=%d)", resp.StatusCode, len(raw))
 	}
 	var parsed struct {
 		Data []struct {
@@ -82,10 +108,12 @@ func (c *Client) ResolveModel(ctx context.Context, override string) (string, err
 	}
 	for _, item := range parsed.Data {
 		if id := strings.TrimSpace(item.ID); id != "" {
+			c.logger().Debug("summarizer models", "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw), "model_count", len(parsed.Data))
 			return id, nil
 		}
 	}
-	return "", fmt.Errorf("summarizer: no models returned by %s (set MCP_SUMMARIZER_MODEL)", endpoint)
+	c.logger().Debug("summarizer models", "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw), "model_count", len(parsed.Data))
+	return "", fmt.Errorf("summarizer: no models returned (set MCP_SUMMARIZER_MODEL)")
 }
 
 // FullSummary summarizes the original transcript before any audio is cut.
@@ -313,15 +341,20 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, max
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 
+	doStart := time.Now()
 	resp, err := c.httpClient().Do(req)
+	doMs := time.Since(doStart).Milliseconds()
 	if err != nil {
-		return "", fmt.Errorf("summarizer: upstream unreachable at %s: %w", endpoint, err)
+		c.logger().Warn("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "duration_ms", doMs, "error_kind", logging.ErrKind(err))
+		return "", &unreachableError{prefix: "summarizer: upstream unreachable:", err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("summarizer: upstream %d from %s (body=%s)", resp.StatusCode, endpoint, truncate(string(raw), 200))
+		c.logger().Warn("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "status", resp.StatusCode, "body_bytes", len(raw), "duration_ms", doMs, "error_kind", "upstream_status")
+		return "", fmt.Errorf("summarizer: upstream status %d (body_bytes=%d)", resp.StatusCode, len(raw))
 	}
+	c.logger().Debug("summarizer chat", "model", model, "max_tokens", maxTokens, "message_count", len(messages), "status", resp.StatusCode, "duration_ms", doMs, "body_bytes", len(raw))
 	var out struct {
 		Choices []struct {
 			Message struct {
@@ -463,12 +496,4 @@ func extractJSONPayload(s string) (string, error) {
 		return "", fmt.Errorf("unterminated JSON object")
 	}
 	return s[objStart : end+1], nil
-}
-
-func truncate(s string, n int) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

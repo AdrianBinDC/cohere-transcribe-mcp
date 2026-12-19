@@ -85,7 +85,7 @@ func TestCutMP3(t *testing.T) {
 		t.Fatalf("generate wav: %v (%s)", err, string(out))
 	}
 	dest := filepath.Join(dir, "clip.mp3")
-	if err := CutMP3(context.Background(), src, Span{Start: 0.5, End: 1.7}, dest); err != nil {
+	if err := CutMP3(context.Background(), nil, src, Span{Start: 0.5, End: 1.7}, dest); err != nil {
 		t.Fatalf("CutMP3: %v", err)
 	}
 	st, err := os.Stat(dest)
@@ -93,7 +93,7 @@ func TestCutMP3(t *testing.T) {
 		t.Fatalf("dest missing or empty: err=%v", err)
 	}
 	if _, err := exec.LookPath("ffprobe"); err == nil {
-		p, err := ProbeFile(context.Background(), dest)
+		p, err := ProbeFile(context.Background(), nil, dest)
 		if err != nil {
 			t.Fatalf("ProbeFile: %v", err)
 		}
@@ -119,7 +119,7 @@ func TestCutAndJoinMP3(t *testing.T) {
 		{Start: 0.2, End: 1.2},
 		{Start: 2.5, End: 3.5},
 	}
-	if err := CutAndJoinMP3(context.Background(), src, keeps, dest); err != nil {
+	if err := CutAndJoinMP3(context.Background(), nil, src, keeps, dest); err != nil {
 		t.Fatalf("CutAndJoinMP3: %v", err)
 	}
 	st, err := os.Stat(dest)
@@ -127,7 +127,7 @@ func TestCutAndJoinMP3(t *testing.T) {
 		t.Fatalf("dest missing or empty: err=%v", err)
 	}
 	if _, err := exec.LookPath("ffprobe"); err == nil {
-		p, err := ProbeFile(context.Background(), dest)
+		p, err := ProbeFile(context.Background(), nil, dest)
 		if err != nil {
 			t.Fatalf("ProbeFile: %v", err)
 		}
@@ -215,12 +215,12 @@ func TestDetectSilenceRange(t *testing.T) {
 		t.Fatalf("generate wav: %v (%s)", err, string(out))
 	}
 
-	if got, err := DetectSilenceRange(context.Background(), src, 5.0, 5.0); err != nil || got != nil {
+	if got, err := DetectSilenceRange(context.Background(), nil, src, 5.0, 5.0); err != nil || got != nil {
 		t.Fatalf("empty range got=%#v err=%v", got, err)
 	}
 
 	// Window [4.5, 9.0] should see [6.0, 7.0] shifted onto original timeline, and exclude [2.0, 3.0].
-	got, err := DetectSilenceRange(context.Background(), src, 4.5, 9.0)
+	got, err := DetectSilenceRange(context.Background(), nil, src, 4.5, 9.0)
 	if err != nil {
 		t.Fatalf("DetectSilenceRange: %v", err)
 	}
@@ -244,11 +244,11 @@ func TestCutLateSpans(t *testing.T) {
 	}
 
 	clipDest := filepath.Join(dir, "late-clip.mp3")
-	if err := CutMP3(context.Background(), src, Span{Start: 6.5, End: 8.5}, clipDest); err != nil {
+	if err := CutMP3(context.Background(), nil, src, Span{Start: 6.5, End: 8.5}, clipDest); err != nil {
 		t.Fatalf("CutMP3 late span: %v", err)
 	}
 	joinDest := filepath.Join(dir, "late-join.mp3")
-	if err := CutAndJoinMP3(context.Background(), src, []Span{
+	if err := CutAndJoinMP3(context.Background(), nil, src, []Span{
 		{Start: 4.0, End: 5.5},
 		{Start: 7.5, End: 9.0},
 	}, joinDest); err != nil {
@@ -256,14 +256,14 @@ func TestCutLateSpans(t *testing.T) {
 	}
 
 	if _, err := exec.LookPath("ffprobe"); err == nil {
-		cp, err := ProbeFile(context.Background(), clipDest)
+		cp, err := ProbeFile(context.Background(), nil, clipDest)
 		if err != nil {
 			t.Fatalf("ProbeFile clip: %v", err)
 		}
 		if math.Abs(cp.DurationS-2.0) > 0.3 {
 			t.Fatalf("clip duration=%.3f want ~2.0", cp.DurationS)
 		}
-		jp, err := ProbeFile(context.Background(), joinDest)
+		jp, err := ProbeFile(context.Background(), nil, joinDest)
 		if err != nil {
 			t.Fatalf("ProbeFile join: %v", err)
 		}

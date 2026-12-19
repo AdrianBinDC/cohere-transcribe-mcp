@@ -10,7 +10,7 @@ import (
 )
 
 func TestWordCacheRoundTrip(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour)
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), 30*24*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

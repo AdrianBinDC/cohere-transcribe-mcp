@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -249,4 +251,38 @@ func TestTranscribeContextCanceled(t *testing.T) {
 			t.Fatal("timed out waiting for Transcribe to return after cancel")
 		}
 	})
+}
+
+func TestTranscribePrivacyMarkerNotLeaked(t *testing.T) {
+	const marker = "SECRET-MARKER"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(marker))
+	}))
+	defer srv.Close()
+	f := filepath.Join(t.TempDir(), "a.wav")
+	_ = os.WriteFile(f, []byte("x"), 0o600)
+	var buf bytes.Buffer
+	c := &Client{BaseURL: srv.URL, HTTPClient: srv.Client(), Log: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	_, status, err := c.Transcribe(context.Background(), TranscribeRequest{FilePath: f, Model: "cohere-nano"})
+	if err == nil || status != 503 {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	if strings.Contains(err.Error(), marker) || strings.Contains(buf.String(), marker) || strings.Contains(buf.String(), srv.URL) {
+		t.Fatalf("marker/URL leaked: err=%v logs=%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), `"status":503`) || !strings.Contains(buf.String(), `"body_bytes"`) {
+		t.Fatalf("expected status/body_bytes in warn, got %s", buf.String())
+	}
+	// Unreachable: closed server must yield a sanitized error that still unwraps.
+	c2 := &Client{BaseURL: srv.URL, HTTPClient: srv.Client(), Log: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	srv.Close()
+	_, _, err = c2.Transcribe(context.Background(), TranscribeRequest{FilePath: f, Model: "cohere-nano"})
+	if err == nil || strings.Contains(err.Error(), srv.URL) {
+		t.Fatalf("unreachable error leaked URL: %v", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("expected errors.As to *url.Error, got %T %v", err, err)
+	}
 }
