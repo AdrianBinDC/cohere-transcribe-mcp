@@ -214,3 +214,36 @@ func TestProbeFileLogsWithoutPath(t *testing.T) {
 		t.Fatalf("log leaked path: %s", out)
 	}
 }
+
+func TestProbeWithTagsReturnsProbeAndTags(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not available")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "episode-42.mp3")
+	args := []string{
+		"-hide_banner", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-ar", "24000", "-ac", "1",
+		"-metadata", "title=Episode 42",
+		"-metadata", "album=Example Podcast",
+		"-c:a", "libmp3lame", "-b:a", "48k",
+		src,
+	}
+	if out, err := exec.CommandContext(context.Background(), "ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg fixture: %v: %s", err, out)
+	}
+	p, tags, err := ProbeWithTags(context.Background(), nil, src)
+	if err != nil {
+		t.Fatalf("ProbeWithTags: %v", err)
+	}
+	if p == nil || math.Abs(p.DurationS-1.0) > 0.25 || p.AudioCodec != "mp3" {
+		t.Fatalf("unexpected probe: %+v", p)
+	}
+	if tags.Title != "Episode 42" || tags.Album != "Example Podcast" {
+		t.Fatalf("unexpected tags: %+v", tags)
+	}
+}

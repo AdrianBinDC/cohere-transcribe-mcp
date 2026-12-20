@@ -10,10 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -232,24 +235,46 @@ func CutAndJoinMP3WithBitrate(ctx context.Context, log *slog.Logger, srcPath str
 	}
 	defer func() { _ = os.RemoveAll(work) }()
 
-	var concat strings.Builder
-	for i, sp := range keeps {
-		if sp.End <= sp.Start {
-			continue
+	var validKeeps []Span
+	for _, sp := range keeps {
+		if sp.End > sp.Start {
+			validKeeps = append(validKeeps, sp)
 		}
-		part := filepath.Join(work, fmt.Sprintf("keep-%03d.wav", i))
-		cmd := exec.CommandContext(ctx, "ffmpeg", cutSegmentArgs(srcPath, sp, sampleRate, part)...)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			warnMediaOp(log, "ffmpeg", t0, err)
-			return fmt.Errorf("cut: segment %d: %w", i, err)
-		}
-		fmt.Fprintf(&concat, "file '%s'\n", escapeConcatPath(part))
 	}
-	if concat.Len() == 0 {
+	if len(validKeeps) == 0 {
 		warnMediaOp(log, "ffmpeg", t0, fmt.Errorf("cut: no valid keep spans"))
 		return fmt.Errorf("cut: no valid keep spans")
+	}
+
+	parts := make([]string, len(validKeeps))
+	workers := min(runtime.NumCPU(), 4)
+	if workers < 1 {
+		workers = 1
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(workers)
+	for i, sp := range validKeeps {
+		i, sp := i, sp
+		part := filepath.Join(work, fmt.Sprintf("keep-%03d.wav", i))
+		parts[i] = part
+		g.Go(func() error {
+			cmd := exec.CommandContext(gctx, "ffmpeg", cutSegmentArgs(srcPath, sp, sampleRate, part)...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("cut: segment %d: %w", i, err)
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		warnMediaOp(log, "ffmpeg", t0, err)
+		return err
+	}
+
+	var concat strings.Builder
+	for _, part := range parts {
+		fmt.Fprintf(&concat, "file '%s'\n", escapeConcatPath(part))
 	}
 	listing := filepath.Join(work, "concat.txt")
 	if err := os.WriteFile(listing, []byte(concat.String()), 0o600); err != nil {

@@ -113,6 +113,69 @@ func ProbeFile(ctx context.Context, log *slog.Logger, path string) (*Probe, erro
 	}, nil
 }
 
+// ProbeWithTags runs a single ffprobe invocation to inspect both format/stream
+// probe fields and container naming tags.
+func ProbeWithTags(ctx context.Context, log *slog.Logger, path string) (*Probe, Tags, error) {
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "format=format_name,duration,size:format_tags:stream=codec_name",
+		"-of", "json",
+		path,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		warnMediaOp(log, "ffprobe", start, err)
+		return nil, Tags{}, fmt.Errorf("probe: ffprobe: %w", err)
+	}
+	var parsed struct {
+		Format struct {
+			FormatName string            `json:"format_name"`
+			Duration   string            `json:"duration"`
+			Size       string            `json:"size"`
+			Tags       map[string]string `json:"tags"`
+		} `json:"format"`
+		Streams []struct {
+			CodecName string `json:"codec_name"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		warnMediaOp(log, "ffprobe", start, err)
+		return nil, Tags{}, fmt.Errorf("probe: decode: %w", err)
+	}
+	dur, _ := strconv.ParseFloat(parsed.Format.Duration, 64)
+	size, _ := strconv.ParseInt(parsed.Format.Size, 10, 64)
+	if size == 0 {
+		if st, err := os.Stat(path); err == nil {
+			size = st.Size()
+		}
+	}
+	codec := ""
+	if len(parsed.Streams) > 0 {
+		codec = parsed.Streams[0].CodecName
+	}
+	norm := make(map[string]string, len(parsed.Format.Tags))
+	for k, v := range parsed.Format.Tags {
+		norm[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	debugMediaOp(log, "ffprobe", start)
+	probe := &Probe{
+		DurationS:  dur,
+		SizeBytes:  size,
+		FormatName: parsed.Format.FormatName,
+		AudioCodec: codec,
+	}
+	tags := Tags{
+		Title:       norm["title"],
+		Album:       norm["album"],
+		Artist:      norm["artist"],
+		AlbumArtist: firstNonEmpty(norm["album_artist"], norm["album-artist"], norm["albumartist"]),
+		Show:        norm["show"],
+	}
+	return probe, tags, nil
+}
+
 // ReadTags returns format tags such as title, album, artist, album_artist, and show.
 // Missing tags are empty.
 func ReadTags(ctx context.Context, log *slog.Logger, path string) (Tags, error) {

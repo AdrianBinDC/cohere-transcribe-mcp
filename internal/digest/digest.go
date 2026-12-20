@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/logging"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/media"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/summarizer"
 )
@@ -47,6 +48,13 @@ func (r Record) Complete() bool {
 type Store interface {
 	GetDigest(ctx context.Context, key string) (Record, bool, error)
 	PutDigest(ctx context.Context, key string, rec Record) error
+}
+
+// LatestByHashStore is an optional Store extension that returns the newest
+// complete cached digest for a content hash, enabling offline cache reads when
+// the summarizer model cannot be probed.
+type LatestByHashStore interface {
+	GetLatestDigestByHash(ctx context.Context, contentHash string) (key string, rec Record, ok bool, err error)
 }
 
 // TranscriptCache reads and writes cached plain transcripts.
@@ -213,20 +221,40 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	_, _ = req.Audio.CleanupExpired()
 	report(0, "resolving digest inputs")
 
-	sumModel, err := req.Summarizer.ResolveModel(ctx, req.SummarizerModel)
-	if err != nil {
-		return nil, err
-	}
-	digestKey := CacheKey(req.ContentHash, req.Model, req.Language, req.TranscriptMode, sumModel)
-
 	var rec Record
 	var hits CacheHits
-	if req.Digests != nil && req.ContentHash != "" {
-		if cached, ok, gerr := req.Digests.GetDigest(ctx, digestKey); gerr == nil && ok {
-			rec = cached
-			hits.FullSummary = strings.TrimSpace(rec.FullSummary) != ""
-			hits.KeepRanges = len(rec.KeepRanges) > 0
-			hits.AbbreviatedSummary = strings.TrimSpace(rec.AbbreviatedSummary) != ""
+	var digestKey string
+	sumModel, err := req.Summarizer.ResolveModel(ctx, req.SummarizerModel)
+	if err != nil {
+		if strings.TrimSpace(req.SummarizerModel) == "" && req.ContentHash != "" {
+			if lbh, ok := req.Digests.(LatestByHashStore); ok {
+				if cachedKey, cachedRec, found, lerr := lbh.GetLatestDigestByHash(ctx, req.ContentHash); lerr == nil && found && cachedRec.Complete() {
+					digestKey = cachedKey
+					rec = cachedRec
+					hits.FullSummary = true
+					hits.KeepRanges = true
+					hits.AbbreviatedSummary = true
+					sumModel = "cached"
+					err = nil
+					req.log().Warn("digest using cached record after summarizer model resolve failed",
+						"request_id", req.RequestID,
+						"content_hash", logging.ShortHash(req.ContentHash),
+					)
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		digestKey = CacheKey(req.ContentHash, req.Model, req.Language, req.TranscriptMode, sumModel)
+		if req.Digests != nil && req.ContentHash != "" {
+			if cached, ok, gerr := req.Digests.GetDigest(ctx, digestKey); gerr == nil && ok {
+				rec = cached
+				hits.FullSummary = strings.TrimSpace(rec.FullSummary) != ""
+				hits.KeepRanges = len(rec.KeepRanges) > 0
+				hits.AbbreviatedSummary = strings.TrimSpace(rec.AbbreviatedSummary) != ""
+			}
 		}
 	}
 

@@ -121,6 +121,13 @@ func (a digestHashAdapter) PutDigest(ctx context.Context, key string, rec digest
 	return a.store.PutDigestWithHash(ctx, key, a.contentHash, rec)
 }
 
+func (a digestHashAdapter) GetLatestDigestByHash(ctx context.Context, contentHash string) (string, digest.Record, bool, error) {
+	if lbh, ok := a.store.(digest.LatestByHashStore); ok {
+		return lbh.GetLatestDigestByHash(ctx, contentHash)
+	}
+	return "", digest.Record{}, false, nil
+}
+
 type clipHashAdapter struct {
 	store       ClipHashStore
 	contentHash string
@@ -167,9 +174,14 @@ func (s *Service) clipStoreFor(contentHash string) clip.Store {
 // recordMetadata extracts container tags once per content hash, resolves display names
 // and slugs, and upserts the record into SQLite. Never fails the parent audio call.
 func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved, rawSource, contentHash string, durationS float64, podcastHint, episodeHint string) AudioMetadata {
+	meta, _ := s.recordMetadataWithProbe(ctx, resolved, rawSource, contentHash, durationS, podcastHint, episodeHint)
+	return meta
+}
+
+func (s *Service) recordMetadataWithProbe(ctx context.Context, resolved *source.Resolved, rawSource, contentHash string, durationS float64, podcastHint, episodeHint string) (AudioMetadata, *media.Probe) {
 	start := time.Now()
 	if resolved == nil || contentHash == "" {
-		return AudioMetadata{}
+		return AudioMetadata{}, nil
 	}
 	ms, hasStore := s.store.(MetadataStore)
 
@@ -189,8 +201,14 @@ func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved,
 		Artist:      existing.Artist,
 		AlbumArtist: existing.AlbumArtist,
 	}
+	var probe *media.Probe
 	if !found || tags.Empty() {
-		if read, err := s.readTags(ctx, resolved.Path); err == nil {
+		if s.clipMediaOps != nil {
+			if read, err := s.clipMediaOps.ReadTags(ctx, resolved.Path); err == nil {
+				tags = read
+			}
+		} else if p, read, err := media.ProbeWithTags(ctx, s.log, resolved.Path); err == nil {
+			probe = p
 			tags = read
 		}
 	}
@@ -216,21 +234,47 @@ func (s *Service) recordMetadata(ctx context.Context, resolved *source.Resolved,
 		meta.SourcePath = resolved.Path
 	}
 
+	if found {
+		if meta.SourceURL == "" {
+			meta.SourceURL = existing.SourceURL
+		}
+		if meta.SourcePath == "" {
+			meta.SourcePath = existing.SourcePath
+		}
+		if meta.DurationSeconds <= 0 {
+			meta.DurationSeconds = existing.DurationSeconds
+		}
+		if meta.Title == "" {
+			meta.Title = existing.Title
+		}
+		if meta.Album == "" {
+			meta.Album = existing.Album
+		}
+		if meta.Show == "" {
+			meta.Show = existing.Show
+		}
+		if meta.Artist == "" {
+			meta.Artist = existing.Artist
+		}
+		if meta.AlbumArtist == "" {
+			meta.AlbumArtist = existing.AlbumArtist
+		}
+		if existing.PodcastSlug != "" && existing.PodcastSlug != "podcast" && (meta.PodcastSlug == "" || meta.PodcastSlug == "podcast") {
+			meta.PodcastName = existing.PodcastName
+			meta.PodcastSlug = existing.PodcastSlug
+		}
+		if existing.EpisodeSlug != "" && existing.EpisodeSlug != "episode" && (meta.EpisodeSlug == "" || meta.EpisodeSlug == "episode") {
+			meta.EpisodeName = existing.EpisodeName
+			meta.EpisodeSlug = existing.EpisodeSlug
+		}
+	}
+
 	if hasStore && ms != nil {
 		if err := ms.UpsertMetadata(ctx, meta); err != nil {
 			s.log.Warn("metadata upsert failed", "content_hash", logging.ShortHash(contentHash), "error_kind", errKind(err), "duration_ms", time.Since(start).Milliseconds(), "err", err)
-		} else if merged, ok, err := ms.GetMetadata(ctx, contentHash); err == nil && ok {
-			return merged
 		}
 	}
-	return meta
-}
-
-func (s *Service) readTags(ctx context.Context, path string) (media.Tags, error) {
-	if s.clipMediaOps != nil {
-		return s.clipMediaOps.ReadTags(ctx, path)
-	}
-	return media.ReadTags(ctx, s.log, path)
+	return meta, probe
 }
 
 type preparedSource struct {
@@ -245,6 +289,13 @@ type preparedSource struct {
 
 	mu       sync.Mutex
 	resolved *source.Resolved
+	probe    *media.Probe
+}
+
+func (p *preparedSource) CachedProbe() *media.Probe {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.probe
 }
 
 func (p *preparedSource) ImmediatePath() string {
@@ -309,10 +360,13 @@ func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	actualHash, err := hashFile(resolved.Path)
-	if err != nil {
-		resolved.Cleanup()
-		return "", err
+	actualHash := resolved.ContentHash
+	if actualHash == "" {
+		actualHash, err = hashFile(resolved.Path)
+		if err != nil {
+			resolved.Cleanup()
+			return "", err
+		}
 	}
 	// DAI guard: never reuse cached timestamps against audio whose bytes changed.
 	if actualHash != p.meta.ContentHash {
@@ -320,7 +374,11 @@ func (p *preparedSource) EnsureAudio(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("%w (expected=%s got=%s; likely dynamic ad insertion or modified file — re-run with source to re-index)", ErrContentChanged, logging.ShortHash(p.meta.ContentHash), logging.ShortHash(actualHash))
 	}
 	if strings.TrimSpace(p.podcastHint) != "" || strings.TrimSpace(p.episodeHint) != "" {
-		p.meta = p.svc.recordMetadata(ctx, resolved, chosen, p.meta.ContentHash, p.meta.DurationSeconds, p.podcastHint, p.episodeHint)
+		var probe *media.Probe
+		p.meta, probe = p.svc.recordMetadataWithProbe(ctx, resolved, chosen, p.meta.ContentHash, p.meta.DurationSeconds, p.podcastHint, p.episodeHint)
+		if probe != nil {
+			p.probe = probe
+		}
 	}
 	p.resolved = resolved
 	p.sourceHint = chosen
@@ -347,12 +405,15 @@ func (s *Service) prepareSource(ctx context.Context, tool, rawSource, wantHash, 
 		if err != nil {
 			return nil, err
 		}
-		contentHash, err := hashFile(resolved.Path)
-		if err != nil {
-			resolved.Cleanup()
-			return nil, err
+		contentHash := resolved.ContentHash
+		if contentHash == "" {
+			contentHash, err = hashFile(resolved.Path)
+			if err != nil {
+				resolved.Cleanup()
+				return nil, err
+			}
 		}
-		meta := s.recordMetadata(ctx, resolved, rawSource, contentHash, 0, podcast, episode)
+		meta, probe := s.recordMetadataWithProbe(ctx, resolved, rawSource, contentHash, 0, podcast, episode)
 		return &preparedSource{
 			svc:         s,
 			tool:        tool,
@@ -363,6 +424,7 @@ func (s *Service) prepareSource(ctx context.Context, tool, rawSource, wantHash, 
 			episodeHint: episode,
 			meta:        meta,
 			resolved:    resolved,
+			probe:       probe,
 		}, nil
 	}
 
