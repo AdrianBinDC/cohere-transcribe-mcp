@@ -809,3 +809,114 @@ func TestRunFallsBackToCachedDigestWhenResolveModelFails(t *testing.T) {
 		t.Fatalf("expected zero summarizer LLM calls, got full=%d keep=%d abbrev=%d", sum.fullCalls, sum.keepCalls, sum.abbrevCalls)
 	}
 }
+
+func TestRunReusesLatestDigestByHashWhenModelNotSpecified(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachedRec := Record{
+		FullSummary:        "Cached full summary.",
+		AbbreviatedSummary: "Cached short summary.",
+		KeepRanges:         []KeepRange{{Start: 0, End: 3, Reason: "Intro."}},
+	}
+	store := &memDigestsByHash{
+		byHash: map[string]struct {
+			key string
+			rec Record
+		}{
+			"hash-slot": {key: "old-model-key", rec: cachedRec},
+		},
+	}
+	sum := &fakeSummarizer{model: "new-default-model"}
+	res, err := Run(context.Background(), Request{
+		Path:          srcPath,
+		ContentHash:   "hash-slot",
+		TranscriptKey: "tkey-slot",
+		Model:         "cohere-nano",
+		Transcripts:   &memTranscripts{},
+		Words:         &memWords{},
+		Digests:       store,
+		Audio:         NewAudioStore(filepath.Join(t.TempDir(), "digest-audio"), 30*time.Minute),
+		ASR:           &fakeASR{},
+		Summarizer:    sum,
+		Media:         &fakeMedia{origDuration: 10, cutDuration: 3},
+	})
+	if err != nil {
+		t.Fatalf("expected cached digest reuse, got %v", err)
+	}
+	if res.FullSummary != cachedRec.FullSummary || res.AbbreviatedSummary != cachedRec.AbbreviatedSummary {
+		t.Fatalf("unexpected summaries: %+v", res)
+	}
+	if !res.CacheHits.FullSummary || !res.CacheHits.KeepRanges || !res.CacheHits.AbbreviatedSummary {
+		t.Fatalf("expected all digest cache hits, got %+v", res.CacheHits)
+	}
+	if res.SummarizerModel != "cached" {
+		t.Fatalf("summarizer_model=%q, want cached", res.SummarizerModel)
+	}
+	if sum.fullCalls != 0 || sum.keepCalls != 0 || sum.abbrevCalls != 0 {
+		t.Fatalf("expected zero summarizer LLM calls, got full=%d keep=%d abbrev=%d", sum.fullCalls, sum.keepCalls, sum.abbrevCalls)
+	}
+}
+
+func TestRunBypassesLatestDigestByHashWhenModelExplicit(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachedRec := Record{
+		FullSummary:        "Old cached full summary.",
+		AbbreviatedSummary: "Old cached short summary.",
+		KeepRanges:         []KeepRange{{Start: 0, End: 3, Reason: "Intro."}},
+	}
+	store := &memDigestsByHash{
+		byHash: map[string]struct {
+			key string
+			rec Record
+		}{
+			"hash-override": {key: "old-model-key", rec: cachedRec},
+		},
+	}
+	sum := &fakeSummarizer{
+		model:      "explicit-model",
+		fullText:   "New full summary.",
+		abbrevText: "New short summary.",
+		selections: []summarizer.KeepSelection{{First: 0, Last: 0, HasIndices: true, Reason: "Intro."}},
+	}
+	asr := &fakeASR{
+		data: &TranscriptData{
+			Text:            "Hello world.",
+			DurationSeconds: 10,
+			Words: []captions.Word{
+				{Word: "Hello", Start: 0, End: 1},
+				{Word: "world.", Start: 1, End: 3},
+			},
+		},
+	}
+	res, err := Run(context.Background(), Request{
+		Path:            srcPath,
+		ContentHash:     "hash-override",
+		TranscriptKey:   "tkey-override",
+		Model:           "cohere-nano",
+		SummarizerModel: "explicit-model",
+		Transcripts:     &memTranscripts{},
+		Words:           &memWords{},
+		Digests:         store,
+		Audio:           NewAudioStore(filepath.Join(t.TempDir(), "digest-audio"), 30*time.Minute),
+		ASR:             asr,
+		Summarizer:      sum,
+		Media:           &fakeMedia{origDuration: 10, cutDuration: 3},
+	})
+	if err != nil {
+		t.Fatalf("expected explicit model digest success, got %v", err)
+	}
+	if res.SummarizerModel != "explicit-model" {
+		t.Fatalf("summarizer_model=%q, want explicit-model", res.SummarizerModel)
+	}
+	if res.CacheHits.FullSummary || res.CacheHits.KeepRanges || res.CacheHits.AbbreviatedSummary {
+		t.Fatalf("expected cache miss on explicit model override, got %+v", res.CacheHits)
+	}
+	if sum.fullCalls != 1 || sum.keepCalls != 1 || sum.abbrevCalls != 1 {
+		t.Fatalf("expected 1 call per summarizer stage, got full=%d keep=%d abbrev=%d", sum.fullCalls, sum.keepCalls, sum.abbrevCalls)
+	}
+}
