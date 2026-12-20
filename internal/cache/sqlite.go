@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/captions"
@@ -24,9 +25,10 @@ import (
 
 // DB is a SQLite-backed transcript cache.
 type DB struct {
-	sql *sql.DB
-	ttl time.Duration // 0 = no expiry
-	log *slog.Logger
+	sql           *sql.DB
+	ttl           time.Duration // 0 = no expiry
+	log           *slog.Logger
+	lastPurgeUnix atomic.Int64
 }
 
 func (db *DB) logger() *slog.Logger {
@@ -77,6 +79,10 @@ func Open(path string, ttl time.Duration, log *slog.Logger) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("cache: wal: %w", err)
 	}
+	if _, err := sqlDB.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("cache: synchronous: %w", err)
+	}
 	if _, err := sqlDB.Exec(`PRAGMA busy_timeout=5000`); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("cache: busy_timeout: %w", err)
@@ -95,6 +101,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
 );
 CREATE INDEX IF NOT EXISTS idx_transcripts_created_at ON transcripts(created_at);
 CREATE INDEX IF NOT EXISTS idx_transcripts_content_hash ON transcripts(content_hash);
+CREATE INDEX IF NOT EXISTS idx_transcripts_hash_created ON transcripts(content_hash, created_at);
 CREATE TABLE IF NOT EXISTS word_timestamps (
 	cache_key TEXT PRIMARY KEY,
 	content_hash TEXT NOT NULL DEFAULT '',
@@ -163,12 +170,16 @@ CREATE INDEX IF NOT EXISTS idx_audio_metadata_episode_slug ON audio_metadata(epi
 	if ttl > 0 {
 		logPurgeCounts(db.logger(), slog.LevelInfo, counts, purgeStart)
 	}
+	db.lastPurgeUnix.Store(time.Now().Unix())
 	return db, nil
 }
 
 // migrateContentHashColumns idempotently adds content_hash + indexes to databases
 // created before audio_metadata lookup existed.
 func migrateContentHashColumns(sqlDB *sql.DB) error {
+	if _, err := sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_transcripts_hash_created ON transcripts(content_hash, created_at)`); err != nil {
+		return fmt.Errorf("index transcripts hash_created: %w", err)
+	}
 	for _, table := range []string{"word_timestamps", "digests", "clips"} {
 		if err := ensureColumn(sqlDB, table, "content_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -176,6 +187,10 @@ func migrateContentHashColumns(sqlDB *sql.DB) error {
 		idx := fmt.Sprintf("CREATE INDEX IF NOT EXISTS idx_%s_content_hash ON %s(content_hash)", table, table)
 		if _, err := sqlDB.Exec(idx); err != nil {
 			return fmt.Errorf("index %s: %w", table, err)
+		}
+		covIdx := fmt.Sprintf("CREATE INDEX IF NOT EXISTS idx_%s_hash_created ON %s(content_hash, created_at)", table, table)
+		if _, err := sqlDB.Exec(covIdx); err != nil {
+			return fmt.Errorf("index %s hash_created: %w", table, err)
 		}
 	}
 	return nil
@@ -215,6 +230,23 @@ func (db *DB) Close() error {
 	return db.sql.Close()
 }
 
+const purgeIntervalSecs int64 = 3600
+
+func (db *DB) maybePurgeExpired(ctx context.Context) {
+	if db.ttl <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	last := db.lastPurgeUnix.Load()
+	if now-last < purgeIntervalSecs {
+		return
+	}
+	if !db.lastPurgeUnix.CompareAndSwap(last, now) {
+		return
+	}
+	_ = db.PurgeExpired(ctx)
+}
+
 // PurgeExpired deletes rows older than the configured TTL. No-op when TTL is 0.
 func (db *DB) PurgeExpired(ctx context.Context) error {
 	start := time.Now()
@@ -223,6 +255,7 @@ func (db *DB) PurgeExpired(ctx context.Context) error {
 		db.logger().Warn("cache purge", "duration_ms", time.Since(start).Milliseconds(), "error_kind", logging.ErrKind(err))
 		return err
 	}
+	db.lastPurgeUnix.Store(time.Now().Unix())
 	logPurgeCounts(db.logger(), slog.LevelDebug, counts, start)
 	return nil
 }
@@ -333,8 +366,61 @@ ON CONFLICT(cache_key) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("cache: put clip: %w", err)
 	}
-	_ = db.PurgeExpired(ctx)
+	db.maybePurgeExpired(ctx)
 	return nil
+}
+
+// GetLatestDigestByHash returns the newest fresh complete digest record for contentHash.
+func (db *DB) GetLatestDigestByHash(ctx context.Context, contentHash string) (string, digest.Record, bool, error) {
+	start := time.Now()
+	key, rec, ok, err := db.getLatestDigestByHashImpl(ctx, contentHash)
+	if err != nil {
+		db.warnCacheOp("digests", "get_latest_by_hash", start, err)
+	} else {
+		db.debugCacheOp("digests", "get_latest_by_hash", start, &ok)
+	}
+	return key, rec, ok, err
+}
+
+func (db *DB) getLatestDigestByHashImpl(ctx context.Context, contentHash string) (string, digest.Record, bool, error) {
+	contentHash = strings.TrimSpace(contentHash)
+	if contentHash == "" {
+		return "", digest.Record{}, false, nil
+	}
+	var cutoff int64
+	if db.ttl > 0 {
+		cutoff = time.Now().Add(-db.ttl).Unix()
+	}
+	rows, err := db.sql.QueryContext(ctx, `
+SELECT cache_key, full_summary, abbreviated_summary, keep_ranges_json, created_at
+FROM digests
+WHERE content_hash = ? AND created_at >= ?
+ORDER BY created_at DESC`, contentHash, cutoff)
+	if err != nil {
+		return "", digest.Record{}, false, fmt.Errorf("cache: get latest digest by hash: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var key string
+		var rec digest.Record
+		var rangesRaw string
+		var createdAt int64
+		if err := rows.Scan(&key, &rec.FullSummary, &rec.AbbreviatedSummary, &rangesRaw, &createdAt); err != nil {
+			return "", digest.Record{}, false, fmt.Errorf("cache: scan latest digest: %w", err)
+		}
+		if strings.TrimSpace(rangesRaw) != "" {
+			if err := json.Unmarshal([]byte(rangesRaw), &rec.KeepRanges); err != nil {
+				continue
+			}
+		}
+		if rec.Complete() {
+			return key, rec, true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", digest.Record{}, false, fmt.Errorf("cache: rows latest digest: %w", err)
+	}
+	return "", digest.Record{}, false, nil
 }
 
 // GetDigest returns cached digest JSON fields when present and fresh.
@@ -415,7 +501,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("cache: put digest: %w", err)
 	}
-	_ = db.PurgeExpired(ctx)
+	db.maybePurgeExpired(ctx)
 	return nil
 }
 
@@ -491,7 +577,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("cache: put words: %w", err)
 	}
-	_ = db.PurgeExpired(ctx)
+	db.maybePurgeExpired(ctx)
 	return nil
 }
 
@@ -568,7 +654,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("cache: put: %w", err)
 	}
-	// TTL purge is best-effort; a failed purge must not fail a successful write.
-	_ = db.PurgeExpired(ctx)
+	// TTL purge is throttled and best-effort; a failed purge must not fail a successful write.
+	db.maybePurgeExpired(ctx)
 	return nil
 }

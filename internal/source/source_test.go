@@ -3,6 +3,8 @@ package source
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -406,5 +408,25 @@ func TestResolvePrivacyMarkerNotLoggedOrInError(t *testing.T) {
 	root := t.TempDir()
 	if _, err := Resolve(context.Background(), filepath.Join(root, "SECRET-MARKER.mp3"), Options{AudioRoot: root, MaxFileSizeMB: 1, Logger: log}); err == nil || strings.Contains(err.Error(), marker) {
 		t.Fatalf("path error leaked marker or wrong: %v", err)
+	}
+}
+
+func TestDownloadComputesStreamingSHA256(t *testing.T) {
+	payload := []byte("example-audio-payload-for-streaming-hash")
+	sum := sha256.Sum256(payload)
+	want := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	got, err := Resolve(context.Background(), srv.URL+"/episode-42.mp3", Options{MaxFileSizeMB: 1, AllowPrivateURLs: true})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	defer got.Cleanup()
+	if got.ContentHash != want {
+		t.Fatalf("ContentHash=%q want=%q", got.ContentHash, want)
 	}
 }

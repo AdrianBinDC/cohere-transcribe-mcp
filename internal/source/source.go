@@ -3,6 +3,8 @@ package source
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,11 +70,12 @@ var dialContext = (&net.Dialer{
 
 // Resolved is a local file ready for upload (may be a temp file).
 type Resolved struct {
-	Path       string
-	Cleanup    func()
-	SourceKind string // path|url
-	Host       string
-	Bytes      int64
+	Path        string
+	Cleanup     func()
+	SourceKind  string // path|url
+	Host        string
+	Bytes       int64
+	ContentHash string
 }
 
 // Options control download and path confinement.
@@ -246,47 +250,55 @@ func isBlockedAddr(addr netip.Addr) bool {
 		cgnatPrefix.Contains(addr)
 }
 
+var (
+	sharedSafeTransportOnce sync.Once
+	sharedSafeTransport     *http.Transport
+)
+
 func safeTransport() *http.Transport {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	// Disable ambient proxy env vars so HTTP_PROXY/HTTPS_PROXY cannot bypass IP checks.
-	tr.Proxy = nil
-	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		if addr, err := netip.ParseAddr(host); err == nil {
-			if isBlockedAddr(addr) {
-				return nil, fmt.Errorf("%w: %s", ErrURLBlocked, addr)
+	sharedSafeTransportOnce.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		// Disable ambient proxy env vars so HTTP_PROXY/HTTPS_PROXY cannot bypass IP checks.
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
 			}
-			return dialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
-		}
-		ips, err := lookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("lookup %s: no addresses", host)
-		}
-		valid := make([]netip.Addr, 0, len(ips))
-		for _, ip := range ips {
-			addr, ok := netip.AddrFromSlice(ip.IP)
-			if !ok || isBlockedAddr(addr) {
-				return nil, fmt.Errorf("%w: %s resolved to %s", ErrURLBlocked, host, addr)
+			if addr, err := netip.ParseAddr(host); err == nil {
+				if isBlockedAddr(addr) {
+					return nil, fmt.Errorf("%w: %s", ErrURLBlocked, addr)
+				}
+				return dialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
 			}
-			valid = append(valid, addr.Unmap())
-		}
-		var lastErr error
-		for _, addr := range valid {
-			conn, err := dialContext(ctx, network, net.JoinHostPort(addr.String(), port))
-			if err == nil {
-				return conn, nil
+			ips, err := lookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
 			}
-			lastErr = err
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("lookup %s: no addresses", host)
+			}
+			valid := make([]netip.Addr, 0, len(ips))
+			for _, ip := range ips {
+				addr, ok := netip.AddrFromSlice(ip.IP)
+				if !ok || isBlockedAddr(addr) {
+					return nil, fmt.Errorf("%w: %s resolved to %s", ErrURLBlocked, host, addr)
+				}
+				valid = append(valid, addr.Unmap())
+			}
+			var lastErr error
+			for _, addr := range valid {
+				conn, err := dialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
 		}
-		return nil, lastErr
-	}
-	return tr
+		sharedSafeTransport = tr
+	})
+	return sharedSafeTransport
 }
 
 func downloadURL(ctx context.Context, raw string, opt Options, log *slog.Logger) (*Resolved, error) {
@@ -301,9 +313,7 @@ func downloadURL(ctx context.Context, raw string, opt Options, log *slog.Logger)
 	case opt.HTTPClient != nil && opt.HTTPClient.Transport != nil:
 		transport = opt.HTTPClient.Transport
 	case !opt.AllowPrivateURLs:
-		tr := safeTransport()
-		defer tr.CloseIdleConnections()
-		transport = tr
+		transport = safeTransport()
 	}
 	// Manual redirect following so we can cap hops, enforce http/https, and keep the final host.
 	client := &http.Client{
@@ -367,7 +377,8 @@ func downloadURL(ctx context.Context, raw string, opt Options, log *slog.Logger)
 		reader = io.LimitReader(resp.Body, maxBytes+1)
 	}
 	readStart := time.Now()
-	written, err = io.Copy(tmp, reader)
+	hasher := sha256.New()
+	written, err = io.Copy(io.MultiWriter(tmp, hasher), reader)
 	readMs := time.Since(readStart).Milliseconds()
 	closeErr := tmp.Close()
 	if err != nil {
@@ -388,11 +399,12 @@ func downloadURL(ctx context.Context, raw string, opt Options, log *slog.Logger)
 	log.Debug("source download", "source_kind", "url", "host", finalHost, "status", resp.StatusCode, "bytes", written, "duration_ms", time.Since(start).Milliseconds(), "send_ms", sendMs, "read_ms", readMs, "redirect_hops", redirectHops)
 
 	return &Resolved{
-		Path:       path,
-		Cleanup:    cleanup,
-		SourceKind: "url",
-		Host:       finalHost,
-		Bytes:      written,
+		Path:        path,
+		Cleanup:     cleanup,
+		SourceKind:  "url",
+		Host:        finalHost,
+		Bytes:       written,
+		ContentHash: hex.EncodeToString(hasher.Sum(nil)),
 	}, nil
 }
 

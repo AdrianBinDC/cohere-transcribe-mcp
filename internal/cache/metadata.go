@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/clip"
 	"github.com/AdrianBinDC/cohere-transcribe-mcp/internal/transcribe"
 )
 
@@ -106,7 +107,7 @@ ON CONFLICT(content_hash) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("cache: upsert metadata: %w", err)
 	}
-	_ = db.PurgeExpired(ctx)
+	db.maybePurgeExpired(ctx)
 	return nil
 }
 
@@ -220,13 +221,17 @@ WHERE 1=1`)
 	}
 	if v := strings.TrimSpace(q.Podcast); v != "" {
 		pat := "%" + strings.ToLower(v) + "%"
-		b.WriteString(` AND (LOWER(m.podcast_name) LIKE ? OR LOWER(m.podcast_slug) LIKE ?)`)
-		args = append(args, pat, pat)
+		slug := clip.Slugify(v, 0)
+		slugPat := "%" + slug + "%"
+		b.WriteString(` AND (LOWER(m.podcast_name) LIKE ? OR LOWER(m.podcast_slug) LIKE ? OR (? != '' AND m.podcast_slug LIKE ?))`)
+		args = append(args, pat, pat, slug, slugPat)
 	}
 	if v := strings.TrimSpace(q.Episode); v != "" {
 		pat := "%" + strings.ToLower(v) + "%"
-		b.WriteString(` AND (LOWER(m.episode_name) LIKE ? OR LOWER(m.episode_slug) LIKE ?)`)
-		args = append(args, pat, pat)
+		slug := clip.Slugify(v, 0)
+		slugPat := "%" + slug + "%"
+		b.WriteString(` AND (LOWER(m.episode_name) LIKE ? OR LOWER(m.episode_slug) LIKE ? OR (? != '' AND m.episode_slug LIKE ?))`)
+		args = append(args, pat, pat, slug, slugPat)
 	}
 	if v := strings.TrimSpace(q.Query); v != "" {
 		pat := "%" + strings.ToLower(v) + "%"

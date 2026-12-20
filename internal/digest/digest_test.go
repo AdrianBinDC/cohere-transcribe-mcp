@@ -738,3 +738,74 @@ func TestRunLogsDigestTimings(t *testing.T) {
 		t.Fatalf("digest timings leaked content: %s", out)
 	}
 }
+
+type memDigestsByHash struct {
+	memDigests
+	byHash map[string]struct {
+		key string
+		rec Record
+	}
+}
+
+func (m *memDigestsByHash) GetLatestDigestByHash(_ context.Context, contentHash string) (string, Record, bool, error) {
+	v, ok := m.byHash[contentHash]
+	return v.key, v.rec, ok, nil
+}
+
+type failingModelSummarizer struct {
+	fakeSummarizer
+	err error
+}
+
+func (f *failingModelSummarizer) ResolveModel(_ context.Context, _ string) (string, error) {
+	return "", f.err
+}
+
+func TestRunFallsBackToCachedDigestWhenResolveModelFails(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "episode.wav")
+	if err := os.WriteFile(srcPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachedRec := Record{
+		FullSummary:        "Cached full summary.",
+		AbbreviatedSummary: "Cached short summary.",
+		KeepRanges:         []KeepRange{{Start: 0, End: 3, Reason: "Intro."}},
+	}
+	store := &memDigestsByHash{
+		byHash: map[string]struct {
+			key string
+			rec Record
+		}{
+			"hash-offline": {key: "cached-key-1", rec: cachedRec},
+		},
+	}
+	sum := &failingModelSummarizer{err: errors.New("summarizer: models status 401")}
+	res, err := Run(context.Background(), Request{
+		Path:          srcPath,
+		ContentHash:   "hash-offline",
+		TranscriptKey: "tkey-offline",
+		Model:         "cohere-nano",
+		Transcripts:   &memTranscripts{},
+		Words:         &memWords{},
+		Digests:       store,
+		Audio:         NewAudioStore(filepath.Join(t.TempDir(), "digest-audio"), 30*time.Minute),
+		ASR:           &fakeASR{},
+		Summarizer:    sum,
+		Media:         &fakeMedia{origDuration: 10, cutDuration: 3},
+	})
+	if err != nil {
+		t.Fatalf("expected offline cached digest success, got %v", err)
+	}
+	if res.FullSummary != cachedRec.FullSummary || res.AbbreviatedSummary != cachedRec.AbbreviatedSummary {
+		t.Fatalf("unexpected summaries: %+v", res)
+	}
+	if !res.CacheHits.FullSummary || !res.CacheHits.KeepRanges || !res.CacheHits.AbbreviatedSummary {
+		t.Fatalf("expected all digest cache hits, got %+v", res.CacheHits)
+	}
+	if res.SummarizerModel != "cached" {
+		t.Fatalf("summarizer_model=%q, want cached", res.SummarizerModel)
+	}
+	if sum.fullCalls != 0 || sum.keepCalls != 0 || sum.abbrevCalls != 0 {
+		t.Fatalf("expected zero summarizer LLM calls, got full=%d keep=%d abbrev=%d", sum.fullCalls, sum.keepCalls, sum.abbrevCalls)
+	}
+}

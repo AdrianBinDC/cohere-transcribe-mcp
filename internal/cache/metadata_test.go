@@ -197,3 +197,114 @@ func TestSearchMetadataJoinsCacheStatusAndRespectsTTL(t *testing.T) {
 		t.Fatalf("expected expired row omitted, got %#v err=%v", expired, err)
 	}
 }
+
+func TestSearchMetadataSlugMatchesPunctuationVariants(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	if err := db.UpsertMetadata(ctx, transcribe.AudioMetadata{
+		ContentHash: "hash-punc",
+		SourceURL:   "https://example.com/ep42.mp3",
+		PodcastName: "Example`s Podcast",
+		EpisodeName: "Episode 42: Speaker’s Update",
+		PodcastSlug: clip.Slugify("Example`s Podcast", 0),
+		EpisodeSlug: clip.Slugify("Episode 42: Speaker’s Update", 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Straight apostrophe query must match backtick and curly-apostrophe stored names via slug matching.
+	matches, err := db.SearchMetadata(ctx, transcribe.MetadataQuery{
+		Podcast: "Example's Podcast",
+		Episode: "Speaker's Update",
+	})
+	if err != nil || len(matches) != 1 || matches[0].ContentHash != "hash-punc" {
+		t.Fatalf("expected 1 punctuation-variant match, got matches=%+v err=%v", matches, err)
+	}
+}
+
+func TestCompositeCoveringIndexesExist(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	want := []string{
+		"idx_transcripts_hash_created",
+		"idx_word_timestamps_hash_created",
+		"idx_digests_hash_created",
+		"idx_clips_hash_created",
+	}
+	for _, idx := range want {
+		var name string
+		err := db.sql.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name)
+		if err != nil || name != idx {
+			t.Fatalf("missing composite index %s: name=%q err=%v", idx, name, err)
+		}
+	}
+}
+
+func TestGetLatestDigestByHash(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "c.db"), time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	// Incomplete digest must be ignored.
+	if err := db.PutDigestWithHash(ctx, "dk-incomplete", "hash-d", digest.Record{
+		FullSummary: "Only full summary",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := db.GetLatestDigestByHash(ctx, "hash-d"); err != nil || ok {
+		t.Fatalf("expected incomplete digest ignored, got ok=%v err=%v", ok, err)
+	}
+
+	// Older complete digest and newer complete digest.
+	older := digest.Record{
+		FullSummary:        "Older full.",
+		AbbreviatedSummary: "Older short.",
+		KeepRanges:         []digest.KeepRange{{Start: 0, End: 2}},
+	}
+	newer := digest.Record{
+		FullSummary:        "Newer full.",
+		AbbreviatedSummary: "Newer short.",
+		KeepRanges:         []digest.KeepRange{{Start: 1, End: 4}},
+	}
+	if err := db.PutDigestWithHash(ctx, "dk-old", "hash-d", older); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutDigestWithHash(ctx, "dk-new", "hash-d", newer); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if _, err := db.sql.Exec(`UPDATE digests SET created_at = ? WHERE cache_key = 'dk-old'`, now-10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.Exec(`UPDATE digests SET created_at = ? WHERE cache_key = 'dk-new'`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.Exec(`UPDATE digests SET created_at = ? WHERE cache_key = 'dk-incomplete'`, now+10); err != nil {
+		t.Fatal(err)
+	}
+
+	key, rec, ok, err := db.GetLatestDigestByHash(ctx, "hash-d")
+	if err != nil || !ok || key != "dk-new" || rec.FullSummary != "Newer full." {
+		t.Fatalf("got key=%q ok=%v rec=%+v err=%v", key, ok, rec, err)
+	}
+
+	// Expire both complete digests -> miss.
+	if _, err := db.sql.Exec(`UPDATE digests SET created_at = ? WHERE cache_key IN ('dk-old', 'dk-new')`, now-7200); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := db.GetLatestDigestByHash(ctx, "hash-d"); err != nil || ok {
+		t.Fatalf("expected expired digests ignored, got ok=%v err=%v", ok, err)
+	}
+}

@@ -734,11 +734,15 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 	_, _, byteCount := prep.SourceInfo()
 
 	probeStart := time.Now()
-	probe, err := media.ProbeFile(ctx, s.log, audioPath)
-	probeMS := time.Since(probeStart).Milliseconds()
-	if err != nil {
-		s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
-		probe = &media.Probe{SizeBytes: byteCount}
+	probe := prep.CachedProbe()
+	var probeMS int64
+	if probe == nil {
+		probe, err = media.ProbeFile(ctx, s.log, audioPath)
+		probeMS = time.Since(probeStart).Milliseconds()
+		if err != nil {
+			s.log.Warn("transcribe", "request_id", requestID, "stage", "probe", "err", err)
+			probe = &media.Probe{SizeBytes: byteCount}
+		}
 	}
 
 	files := []string{audioPath}
