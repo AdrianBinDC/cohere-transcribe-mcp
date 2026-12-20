@@ -1,0 +1,11 @@
+# Overlay: Linux host networking for loopback-bound local LLM servers (no API key).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.host.yml up -d
+services:
+  mcp:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      COHERE_BASE_URL: ${COHERE_BASE_URL:-http://127.0.0.1:8011}
+      MCP_LISTEN: ${MCP_LISTEN:-127.0.0.1:8084}
+      MCP_SUMMARIZER_BASE_URL: ${MCP_SUMMARIZER_BASE_URL:-http://127.0.0.1:8000}
