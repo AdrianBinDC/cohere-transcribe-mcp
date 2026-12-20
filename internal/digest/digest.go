@@ -254,6 +254,24 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 				hits.FullSummary = strings.TrimSpace(rec.FullSummary) != ""
 				hits.KeepRanges = len(rec.KeepRanges) > 0
 				hits.AbbreviatedSummary = strings.TrimSpace(rec.AbbreviatedSummary) != ""
+			} else if strings.TrimSpace(req.SummarizerModel) == "" {
+				// No explicit model requested: treat digest cache as a slot so
+				// swapping/renaming the default summarizer model doesn't miss
+				// complete digests that lookup reports as has_digest=true.
+				if lbh, ok := req.Digests.(LatestByHashStore); ok {
+					if cachedKey, cachedRec, found, lerr := lbh.GetLatestDigestByHash(ctx, req.ContentHash); lerr == nil && found && cachedRec.Complete() {
+						digestKey = cachedKey
+						rec = cachedRec
+						hits.FullSummary = true
+						hits.KeepRanges = true
+						hits.AbbreviatedSummary = true
+						sumModel = "cached"
+						req.log().Info("digest reused cached record across summarizer model",
+							"request_id", req.RequestID,
+							"content_hash", logging.ShortHash(req.ContentHash),
+						)
+					}
+				}
 			}
 		}
 	}
