@@ -13,8 +13,9 @@ This repo ships the **Go MCP client + Docker Compose stack**. Model weights stay
 - 🎧 **Quote and topic clips** — `clip` finds one spoken passage from an exact quote, an approximate quote, or a topic, then checks the chosen boundaries before cutting the MP3.
 - ✂️ **Tight, ad-free listening digests** — `digest` summarizes an episode, picks the high-signal timed segments (dropping ads, sponsor reads, long previews, and filler), snaps cuts to nearby silence with `ffmpeg`, stitches a compact MP3, and writes an abbreviated summary of what survived.
 - ⚡ **Zero wasted GPU or LLM work** — transcripts, word timestamps, summaries, and keep ranges are keyed by audio content hash and cached in SQLite for **30 days** across tools. Abbreviated MP3s live on disk for **30 minutes** and rebuild audio-only from cached keep ranges if expired.
-- 🎧 **Built for real-world podcasts** — follows CDN redirects automatically, splits multi-hour audio over ~65 minutes on the client side, and transcribes chunks in parallel (`MCP_MAX_IN_FLIGHT`).
-- 🪶 **Low-footprint by default** — boots with **Cohere Transcribe 2.0 Nano (450M)** for shared-GPU co-tenancy, or switches to **Transcribe 2.0 (2B)** with `./scripts/ctm up full`.
+- 🎧 **Built for real-world podcasts** — follows CDN redirects automatically (with SSRF blocking), splits multi-hour audio over ~65 minutes on the client side, streams multipart ASR uploads, and transcribes chunks in parallel (`MCP_MAX_IN_FLIGHT`).
+- 📡 **Live progress notifications** — `captions` and `clip` emit SSE progress notifications while long audio is processed.
+- 🪶 **Low-footprint by default** — boots with **Cohere Transcribe 2.0 Nano (450M)** for shared-GPU co-tenancy, or switches to **Transcribe 2.0 (2B)** with `./scripts/ctm up full`. Output speech MP3s default to `48k` mono (`MCP_AUDIO_BITRATE`, range `16`–`320`).
 
 ```mermaid
 flowchart LR
@@ -39,6 +40,14 @@ curl -fsS http://127.0.0.1:8084/healthz
 Point your MCP client at **`http://127.0.0.1:8084/mcp`**.
 
 The default setup binds MCP to **localhost only**: the Go binary listens on `127.0.0.1:8084`, and Compose maps **`127.0.0.1:8084:8084`** on the host (the container still uses `MCP_LISTEN=:8084` internally). To expose MCP on your LAN, explicitly set `MCP_LISTEN=0.0.0.0:8084` for a bare-metal run, or change the Compose port publish to `"8084:8084"`.
+
+On **Linux**, if your local summarizer LLM binds to `127.0.0.1:8000` without an API key, add the optional host-network overlay so `mcp` can reach it directly over loopback (while staying bound to `127.0.0.1:8084`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.host.yml up -d
+```
+
+If your summarizer requires bearer auth, set `MCP_SUMMARIZER_API_KEY`.
 
 ---
 
@@ -73,9 +82,9 @@ Generates ready-to-use **SRT** (`HH:MM:SS,mmm`) and **WebVTT** (`WEBVTT`, `HH:MM
 Turns a long recording (for example, *Example Podcast — Episode 42*) from `source` or cached `content_hash` into a full summary, a tight ad-free listening cut, and an abbreviated summary of the kept material.
 
 1. Reuses cached transcript and word timestamps when present (or fetches them in one `verbose_json` pass).
-2. Asks your local OpenAI-compatible chat-completions server (`MCP_SUMMARIZER_BASE_URL`, thinking disabled) for a **full summary** of the original transcript.
+2. Asks your local OpenAI-compatible chat-completions server (`MCP_SUMMARIZER_BASE_URL`, thinking disabled) for a **full summary** of the original transcript. If a reasoning model exhausts `max_tokens` and returns truncated/empty content, the client automatically retries with a doubled budget.
 3. Selects high-signal timed keep ranges — keeping main claims and key details while dropping ads, sponsor reads, previews, and filler.
-4. Snaps cut boundaries to nearby silence with `ffmpeg` (falling back gracefully to word edges if no silence is nearby) and joins the kept segments into a single speech MP3.
+4. Snaps cut boundaries to nearby silence with `ffmpeg` (using fast seeking and window-scoped silence detection, falling back gracefully to word edges if no silence is nearby) and joins the kept segments into a single speech MP3 (`MCP_AUDIO_BITRATE`, default `48k` mono).
 5. Writes an **abbreviated summary** covering only the kept material.
 
 When called with `content_hash`, warm JSON + fresh MP3 cache hits return immediately with zero HTTP downloads; if the MP3 expired, `digest` re-retrieves the stored source (verifying SHA-256 to guard against dynamic ad insertion) and rebuilds only the MP3.
@@ -225,7 +234,8 @@ flowchart TD
 | `./scripts/ctm status` | Container status, `/healthz`, and active MCP/ASR caps |
 | `./scripts/ctm pull` | Pull upstream images |
 
-- 📊 **Structured observability:** JSON logs record `download_ms`, `probe_ms`, `upstream_ms`, `total_ms`, cache-hit flags, and `in_flight` concurrency so you can separate CDN latency from GPU time.
+- 📊 **Privacy-preserving structured observability:** configurable via `MCP_LOG_LEVEL` (`debug|info|warn|error`) and `MCP_LOG_FORMAT` (`json|text`). Logs record `download_ms`, `probe_ms`, `upstream_ms`, `total_ms`, stage timings, cache-hit flags, summarizer token usage (`prompt_tokens`, `completion_tokens`, `reasoning_tokens`), and `in_flight` concurrency without logging raw transcripts or secrets.
+- 🛡️ **Hardening:** URL downloads block SSRF targets, and `MCP_AUDIO_ROOT` enforces symlink-safe path jailing.
 - 🧩 **Long-audio chunking:** Files over ~65 minutes (`MCP_MAX_DURATION_S=3900`) or `MCP_MAX_FILE_SIZE_MB=700` are split client-side and uploaded in parallel. Keep MCP and vLLM duration, file-size, and **decode-bytes** caps matched — see [AGENTS.md](AGENTS.md).
 
 See [AGENTS.md](AGENTS.md) for all environment knobs, module layout, architecture constraints, and local verification commands.
